@@ -128,10 +128,32 @@ See `.env.example`. Important flags:
 | `NOTIFY_MAX_CAMPAIGNS_PER_DAY`                                     | Campaigns per rolling 24 hours (default 3).                                                                                                                                                                                          |
 | `NOTIFY_MAX_CAMPAIGNS`, `NOTIFY_RATE_LIMIT_DAYS`                   | Campaigns per rolling window (default 6 per 30 days).                                                                                                                                                                                |
 | `NOTIFY_MAX_CONTACTS_PER_CAMPAIGN`                                 | Contacts per Notify tap (default 100).                                                                                                                                                                                               |
+| `ALERT_EMAILS`, `ALERT_FROM`, `SMTP_*`, `ALERT_FAILURE_RATE`, `ALERT_MIN_PUSHES` | Email alerts to the founders when delivery fails; off while `ALERT_EMAILS` is empty. See [Delivery alerts](#delivery-alerts). |
 
 With `ENVIRONMENT=production` the server refuses to start unless `PUSH_STUB_MODE=false`, `APNS_PRODUCTION=true`, `APNS_KEY_ID` and `APNS_TEAM_ID` are set, and an APNs key is given (`APNS_KEY`, or a file at `APNS_KEY_FILE`). The error names the settings, never their values.
 
 FastAPI's built-in OpenTelemetry is switched off in code, in every environment, so no `OTEL_*` variable can turn on tracing or export.
+
+### Delivery alerts
+
+The server emails the founders when delivery goes wrong, because users never see a failed push. Settings (all in `.env`, see `.env.example`):
+
+| Variable | Meaning |
+| --- | --- |
+| `ALERT_EMAILS` | Comma-separated recipients. Empty (default) turns alerts off. Use two or more in production (one logs a warning at startup). A bad address stops startup; the error names the setting, never the value. |
+| `ALERT_FROM` | Sender: a bare address, no display name (`alerts@example.org`, not `AfterCare <alerts@example.org>`). |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD` | The mail server. Port defaults to 465. `SMTP_HOST` and `ALERT_FROM` are required when `ALERT_EMAILS` is set. |
+| `ALERT_FAILURE_RATE`, `ALERT_MIN_PUSHES` | Push failure threshold (defaults 0.2 and 20): alert when more than that share of yesterday's pushes failed and there were at least that many. |
+
+Three things send an alert:
+
+- **Push failures:** yesterday's `pushes_failed` over `pushes_ok + pushes_failed` is above `ALERT_FAILURE_RATE`. `pushes_dead` (a token the provider says is gone) is not counted.
+- **Circuit breaker:** `breaker_trips` was above 0 yesterday.
+- **A background job crashed:** the mail names the job and the exception type, nothing else. It goes out at once.
+
+The two daily checks look at yesterday (UTC) and run after the daily cleanup, so expect up to about a day of delay. At most one mail per kind per UTC day is sent, even across restarts and processes (recorded as `alerts_sent_*` in `daily_stats`). A failed send is logged by exception type only and retried at the next check.
+
+Mail is always encrypted: port 465 uses implicit TLS; any other port must offer STARTTLS or nothing is sent. Use an **EU-run SMTP provider** (for example Scaleway Transactional Email or Brevo). The provider sees the alert text (counts only, no identifiers) and the recipient addresses. One message goes to all recipients, so they see each other's addresses.
 
 ### Test instance on Scalingo
 

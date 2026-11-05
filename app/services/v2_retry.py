@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass
 
 import app.database as database
-from app.services import stats
+from app.services import alerts, stats
 from app.services.push import PUSH_DEAD_TOKEN, PUSH_OK, send_push, wake_all
 
 logger = logging.getLogger(__name__)
@@ -174,4 +174,5 @@ async def run_worker() -> None:
             await process_due()
         except Exception as exc:
             logger.error("Job v2 wake retry failed: %s", type(exc).__name__)
+            await alerts.job_failed("v2 wake retry", type(exc).__name__)
         await asyncio.sleep(TICK_SECONDS)

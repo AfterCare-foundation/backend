@@ -125,6 +125,18 @@ def sql(statement: str) -> str:
     return asyncio.run(_sql(statement)).strip()
 
 
+@pytest.fixture(autouse=True)
+def no_real_smtp(monkeypatch):
+    """No test may open an SMTP connection. Tests that need mail install their own fake."""
+
+    class Guard:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("tests must not open SMTP")
+
+    monkeypatch.setattr("smtplib.SMTP", Guard)
+    monkeypatch.setattr("smtplib.SMTP_SSL", Guard)
+
+
 @pytest.fixture
 def client():
     wipe_db()
