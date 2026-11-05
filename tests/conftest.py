@@ -62,6 +62,9 @@ os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 # real APNs settings and switch /docs off. Forced, not setdefault, so a stray
 # ENVIRONMENT=production in the shell or .env can't change what the tests cover.
 os.environ["ENVIRONMENT"] = "development"
+# A developer's .env must not turn on real alert mail in tests. Environment
+# variables beat .env, so an empty value here switches alerts off.
+os.environ["ALERT_EMAILS"] = ""
 
 from fastapi.testclient import TestClient  # noqa: E402
 

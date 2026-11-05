@@ -7,6 +7,20 @@ from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _is_plain_address(entry: str) -> bool:
+    # Exactly one "@", no whitespace, comma, angle brackets, CR or LF (header injection).
+    return entry.count("@") == 1 and not any(c.isspace() or c in ",<>" for c in entry)
+
+
+def parse_alert_emails(raw: str) -> list[str]:
+    """Split a comma-separated recipient list. The error never contains the value."""
+    entries = [e.strip() for e in raw.split(",")]
+    entries = [e for e in entries if e]
+    if not all(_is_plain_address(e) for e in entries):
+        raise ValueError("ALERT_EMAILS has an invalid address")
+    return entries
+
+
 class Settings(BaseSettings):
     # hide_input_in_errors: a startup error must never echo setting values
     # (database password, APNs private key). Errors name settings only.
@@ -63,6 +77,44 @@ class Settings(BaseSettings):
     notify_max_campaigns: int = 6
     notify_max_campaigns_per_day: int = 3  # rolling 24 hours
     notify_max_contacts_per_campaign: int = 100
+
+    # Delivery alert emails to the founders. ALERT_EMAILS is comma-separated and
+    # parsed by parse_alert_emails (pydantic would want JSON for a list). Empty = alerts off.
+    alert_emails: str = ""
+    # Bare address, no display name.
+    alert_from: str = ""
+    smtp_host: str = ""
+    # 465 = implicit TLS; any other port must offer STARTTLS.
+    smtp_port: int = 465
+    smtp_username: str = ""
+    smtp_password: str = ""
+    # Alert when more than this share of yesterday's pushes failed...
+    alert_failure_rate: float = 0.2
+    # ...and there were at least this many pushes.
+    alert_min_pushes: int = 20
+
+    @model_validator(mode="after")
+    def _alerts_must_be_complete(self):
+        problems = []
+        try:
+            recipients = parse_alert_emails(self.alert_emails)
+        except ValueError as exc:
+            problems.append(str(exc))
+            recipients = []
+        if recipients:
+            if not self.smtp_host.strip():
+                problems.append("SMTP_HOST must be set")
+            if not self.alert_from.strip():
+                problems.append("ALERT_FROM must be set")
+            elif not _is_plain_address(self.alert_from.strip()):
+                problems.append("ALERT_FROM must be a bare address")
+            if not 0 < self.alert_failure_rate < 1:
+                problems.append("ALERT_FAILURE_RATE must be between 0 and 1")
+            if self.alert_min_pushes < 1:
+                problems.append("ALERT_MIN_PUSHES must be at least 1")
+        if problems:
+            raise ValueError("Incomplete delivery alert configuration: " + "; ".join(problems))
+        return self
 
     @model_validator(mode="after")
     def _production_must_be_safe(self):
