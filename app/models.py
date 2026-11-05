@@ -26,6 +26,24 @@ def require_hash(value: str) -> str:
     return value
 
 
+def decode_payload(v: str) -> bytes:
+    """The fixed-size Base64 rule: 380 characters decoding to 284 bytes.
+
+    Length first: a huge value is refused before any regex or decoding.
+    The message is fixed text: the value must never be echoed or logged.
+    """
+    problem = ValueError(f"encrypted_payload must be {PAYLOAD_B64_CHARS} Base64 characters (one padded message)")
+    if len(v) != PAYLOAD_B64_CHARS or _PAYLOAD_RE.fullmatch(v) is None:
+        raise problem
+    try:
+        decoded = base64.b64decode(v, validate=True)
+    except (binascii.Error, ValueError):
+        raise problem from None
+    if len(decoded) != PAYLOAD_BYTES:
+        raise problem
+    return decoded
+
+
 def require_credential(value: str) -> str:
     if not is_sha256_hex(value):
         raise ValueError("device_credential must be 32 random bytes as 64 lowercase hex chars")
@@ -96,17 +114,7 @@ class Delivery(BaseModel):
     @field_validator("encrypted_payload")
     @classmethod
     def validate_payload(cls, v: str) -> str:
-        # Length first: a huge value is refused before any regex or decoding.
-        # The message is fixed text: the payload must never be echoed or logged.
-        problem = ValueError(f"encrypted_payload must be {PAYLOAD_B64_CHARS} Base64 characters (one padded message)")
-        if len(v) != PAYLOAD_B64_CHARS or _PAYLOAD_RE.fullmatch(v) is None:
-            raise problem
-        try:
-            decoded = base64.b64decode(v, validate=True)
-        except (binascii.Error, ValueError):
-            raise problem from None
-        if len(decoded) != PAYLOAD_BYTES:
-            raise problem
+        decode_payload(v)
         return v
 
     @field_validator("et_hash")
