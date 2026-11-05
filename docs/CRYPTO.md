@@ -148,19 +148,32 @@ The token must pass the server's format rule (`app/push_tokens.py`). A token too
 
 ### 4.3 Endpoints (planned, not live)
 
-- `POST /slots {route_id, slot_secret, sealed_push}` → `200` joined or re-scanned (same secret: sealed push replaced, expiry not extended); `409 code_in_use` for a full or burned card (identical answer). Optional `new_install: true` bumps a daily counter.
-- `POST /slots/reseal {cards:[{route_id, slot_secret, sealed_push}]}` (≤ 100): new push token or language. Clears the slot's dead mark.
-- `POST /notify {campaign_id, deliveries:[{route_id, slot_secret, seal_key, payload}]}`: unique `route_id`s, ≤ 100 deliveries, exact lengths. One transaction claims the campaign id, checks each sender slot by (`route_id`, `slot_hash`), bumps its send counters (`429` when over the per-card limit: **2 per day and 4 per 30 days per slot**), and stores a mailbox row for the other slot if there is one. After commit, it opens each recipient's seal and wakes it. Response `{status, sent, waiting}`. `409 campaign_already_used` on a reused campaign id: the app treats it as "already sent".
-- `POST /inbox {cards:[{route_id, slot_secret}], first_open_today?, first_open_this_month?}` → `{notifications:[{id, enc}], cards:[{route_id, connected}]}`. The two optional booleans bump daily counters only.
-- `POST /inbox/confirm {cards:[…], ids:[…]}`: deletes only ids that belong to the proven slots.
-- `POST /forget {cards:[…]}`: burns each route and deletes each slot (its mailbox cascades).
+- `POST /v2/slots {route_id, slot_secret, sealed_push}` → `200` joined or re-scanned (same secret: sealed push replaced, expiry not extended); `409 code_in_use` for a full or burned card (identical answer). Optional `new_install: true` bumps a daily counter.
+- `POST /v2/slots/reseal {cards:[{route_id, slot_secret, sealed_push}]}` (≤ 100): new push token or language. Clears the slot's dead mark.
+- `POST /v2/notify {campaign_id, deliveries:[{route_id, slot_secret, seal_key, payload}]}`: unique `route_id`s, ≤ 100 deliveries, exact lengths. One transaction claims the campaign id, checks each sender slot by (`route_id`, `slot_hash`), bumps its send counters (`429` when over the per-card limit: **2 per day and 4 per 30 days per slot**), and stores a mailbox row for the other slot if there is one. After commit, it opens each recipient's seal and wakes it. Response `{status, sent, waiting}`. `409 campaign_already_used` on a reused campaign id: the app treats it as "already sent".
+- `POST /v2/inbox {cards:[{route_id, slot_secret}], first_open_today?, first_open_this_month?}` → `{notifications:[{id, enc}], cards:[{route_id, connected}]}`. The two optional booleans bump daily counters only.
+- `POST /v2/inbox/confirm {cards:[…], ids:[…]}`: deletes only ids that belong to the proven slots.
+- `POST /v2/forget {cards:[…]}`: burns each route and deletes each slot (its mailbox cascades).
+
+All v2 paths live under `/v2` (v1 owns `/notify` and `/inbox` until it is removed). Bodies refuse unknown fields. `route_id`, `slot_secret` and `seal_key` are exactly 64 lowercase hex; `sealed_push` and `payload` are exactly 380 Base64 characters; `route_id` is unique within every card list; card lists hold 1–100 entries and `ids` 1–200.
+
+Answers (`detail` is fixed text and never quotes input):
+
+| Status | `detail` | Meaning |
+|---|---|---|
+| 403 | `unknown_card` | A card is not proven: no slot with (`route_id`, `slot_hash`). A wrong secret and an unknown route give the same answer. Any unproven card fails the whole request; nothing changes. |
+| 409 | `code_in_use` | Join refused: the card is full or burned (one identical answer). |
+| 409 | `campaign_already_used` | The `campaign_id` was already used. |
+| 429 | `send_limit` | A sender slot is over its limit. |
+| 422 | (validation list) | Validation failed. Values are never echoed. |
+| 413 | `body_too_large` | Request body over the size cap. |
 
 ### 4.4 Phone-side rules
 
 - Derive `slot_secret` as in §4.1.
 - Send scans one at a time as they happen, never batched: rows written in one transaction sit together in a backup.
 - A `409` to a resent `campaign_id` means the earlier send went through.
-- Call `/slots/reseal` when the push token or language changes.
+- Call `/v2/slots/reseal` when the push token or language changes.
 - Send the usage booleans at most once per day / month.
 - Use a fresh random 12-byte nonce for every seal and every message. Both phones on a card share `seal_key` and `msg_key`, so a reused nonce breaks AES-GCM. The vector nonces below are for tests only.
 
