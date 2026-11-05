@@ -9,12 +9,14 @@
 import asyncio
 import base64
 import hashlib
+import json
 import os
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 import asyncpg
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 DEFAULT_TEST_DATABASE_URL = "postgresql://aftercare_dev:aftercare_dev_password@localhost:5432/aftercare_test"
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -194,3 +196,30 @@ def waiting(client, *, device: str) -> list[str]:
     response = pull_inbox(client, device=device)
     assert response.status_code == 200, response.text
     return [n["enc"] for n in response.json()["notifications"]]
+
+
+def v2_card(card: str, phone: str, platform: str = "ios", lang: str = "en", seal_key: str | None = None) -> dict:
+    """One phone's view of a v2 card: route id, slot secret, seal key and a real sealed push."""
+    seal_key = seal_key or sha256_hex(f"seal:{card}")
+    plaintext = json.dumps(
+        {"p": platform, "t": push_token_for(phone), "l": lang}, separators=(",", ":")
+    ).encode().ljust(256, b"\x00")
+    nonce = os.urandom(12)
+    sealed = base64.b64encode(nonce + AESGCM(bytes.fromhex(seal_key)).encrypt(nonce, plaintext, None)).decode()
+    return {
+        "route_id": sha256_hex(f"route:{card}"),
+        "slot_secret": sha256_hex(f"slot:{card}:{phone}"),
+        "seal_key": seal_key,
+        "sealed_push": sealed,
+    }
+
+
+def post_concurrently(client, path: str, bodies: list[dict]) -> list:
+    """POST all bodies at the same time through the app's own event loop."""
+    import httpx
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as ac:
+            return await asyncio.gather(*(ac.post(path, json=b) for b in bodies))
+
+    return client.portal.call(run)

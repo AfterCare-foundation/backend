@@ -1,7 +1,25 @@
 # app/routes/v2.py
 #
-# v2.1 routes, mounted under /v2 (docs/CRYPTO.md section 4).
+# v2.1 routes, mounted under /v2 (docs/CRYPTO.md section 4). Thin: the logic is
+# in app/services/v2_flow.py.
 
-from fastapi import APIRouter
+import asyncpg
+from fastapi import APIRouter, Depends
+
+from app.database import get_db
+from app.models import V2JoinRequest, V2ResealRequest
+from app.services import v2_flow
 
 router = APIRouter()
+
+
+@router.post("/slots")
+async def join_slot(body: V2JoinRequest, conn: asyncpg.Connection = Depends(get_db)):
+    await v2_flow.join_slot(conn, body)
+    return {"status": "ok"}
+
+
+@router.post("/slots/reseal")
+async def reseal(body: V2ResealRequest, conn: asyncpg.Connection = Depends(get_db)):
+    await v2_flow.reseal_cards(conn, body.cards)
+    return {"status": "ok"}
