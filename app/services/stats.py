@@ -15,6 +15,7 @@ import asyncpg
 
 logger = logging.getLogger(__name__)
 
+# A new metric of either kind must be added to the expected list in tests/test_published_stats.py.
 # Events (a number added each time it happens)
 FIRST_OPEN_TODAY = "first_open_today"              # v2: a phone says it opened the app for the first time today
 FIRST_OPEN_THIS_MONTH = "first_open_this_month"  # v2: ... this month
@@ -40,6 +41,8 @@ SUBSCRIPTIONS_EXPIRED = "subscriptions_expired"  # reached the 180-day limit
 TOKENS_WIPED = "tokens_wiped"                    # dead push tokens erased (subscription kept)
 
 # Snapshots (the day's value is set, not added to)
+# A new snapshot metric must also be added to the IN (...) list in
+# migrations/010_published_stats.sql, or the published view will sum it.
 ACTIVE_CODES = "active_codes"
 ACTIVE_DEVICES = "active_devices"
 WAITING_MESSAGES = "waiting_messages"
