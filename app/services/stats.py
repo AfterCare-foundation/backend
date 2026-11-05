@@ -39,6 +39,10 @@ WAKE_RETRIES_GIVEN_UP = "wake_retries_given_up"  # v2: a wake failed on every re
 DELETE_REQUESTS = "delete_requests"              # "delete my data"
 SUBSCRIPTIONS_EXPIRED = "subscriptions_expired"  # reached the 180-day limit
 TOKENS_WIPED = "tokens_wiped"                    # dead push tokens erased (subscription kept)
+# A delivery alert email of this kind went out today; the once-a-day marker (app/services/alerts.py).
+ALERTS_SENT_PUSH_FAILURES = "alerts_sent_push_failures"
+ALERTS_SENT_BREAKER = "alerts_sent_breaker"
+ALERTS_SENT_JOB_FAILED = "alerts_sent_job_failed"
 
 # Snapshots (the day's value is set, not added to)
 # A new snapshot metric must also be added to the IN (...) list in

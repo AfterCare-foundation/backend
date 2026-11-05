@@ -62,6 +62,9 @@ os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 # real APNs settings and switch /docs off. Forced, not setdefault, so a stray
 # ENVIRONMENT=production in the shell or .env can't change what the tests cover.
 os.environ["ENVIRONMENT"] = "development"
+# A developer's .env must not turn on real alert mail in tests. Environment
+# variables beat .env, so an empty value here switches alerts off.
+os.environ["ALERT_EMAILS"] = ""
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -120,6 +123,18 @@ async def _sql(statement: str) -> str:
 def sql(statement: str) -> str:
     """Run one statement on the test database; rows come back like `psql -t -A`."""
     return asyncio.run(_sql(statement)).strip()
+
+
+@pytest.fixture(autouse=True)
+def no_real_smtp(monkeypatch):
+    """No test may open an SMTP connection. Tests that need mail install their own fake."""
+
+    class Guard:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("tests must not open SMTP")
+
+    monkeypatch.setattr("smtplib.SMTP", Guard)
+    monkeypatch.setattr("smtplib.SMTP_SSL", Guard)
 
 
 @pytest.fixture

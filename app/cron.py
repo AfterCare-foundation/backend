@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import app.database as database
 from app.config import settings
-from app.services import stats
+from app.services import alerts, stats
 from app.services.push import PUSH_DEAD_TOKEN, PUSH_OK, send_push, wake_all
 from app.services.tokens import mark_dead
 from app.services.v2_flow import SEND_WINDOW_DAYS
@@ -171,20 +171,27 @@ async def cleanup_expired_subscriptions():
             # Today's totals, taken after the cleanup.
             await stats.record_snapshot(conn)
 
+    # After the cleanup transaction has committed: a slow mail or an alert-side
+    # error can't hold up or roll back the deletions (invariant 5). Never raises.
+    await alerts.check_delivery()
+
+
+async def run_job_once(name, job):
+    """Run one job. A crash is logged (type name only) and mailed to the founders."""
+    try:
+        await job()
+    except Exception as exc:
+        logger.error("Job %s failed: %s", name, type(exc).__name__)
+        await alerts.job_failed(name, type(exc).__name__)
+
 
 async def run_dispatcher():
     while True:
-        try:
-            await dispatch_wakeups()
-        except Exception as exc:
-            logger.error("Job dispatch_wakeups failed: %s", type(exc).__name__)
+        await run_job_once("dispatch_wakeups", dispatch_wakeups)
         await asyncio.sleep(DISPATCH_INTERVAL_SECONDS)
 
 
 async def run_cleanup():
     while True:
-        try:
-            await cleanup_expired_subscriptions()
-        except Exception as exc:
-            logger.error("Job cleanup_expired_subscriptions failed: %s", type(exc).__name__)
+        await run_job_once("cleanup_expired_subscriptions", cleanup_expired_subscriptions)
         await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)

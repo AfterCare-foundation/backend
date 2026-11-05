@@ -177,3 +177,61 @@ def test_env_example_has_exactly_the_settings_keys():
         if not line.lstrip().startswith("#") and (m := re.match(r"([A-Z][A-Z0-9_]*)=", line))
     }
     assert keys == {name.upper() for name in Settings.model_fields}
+
+
+ALERTS_OK = dict(
+    alert_emails="a@example.org, b@example.org",
+    alert_from="alerts@example.org",
+    smtp_host="smtp.example.org",
+)
+
+
+def test_alert_recipients_are_trimmed_and_empties_dropped():
+    from app.config import parse_alert_emails
+
+    assert parse_alert_emails(" a@example.org , b@example.org ,") == ["a@example.org", "b@example.org"]
+    assert parse_alert_emails("") == []
+    assert make(**ALERTS_OK).smtp_port == 465
+    assert make().alert_emails == ""
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "a@example.org\r\nBcc: SECRETMARK@evil.test",
+        "<SECRETMARK@example.org>",
+        "SECRETMARK.example.org",
+        "SECRETMARK@@example.org",
+        "SECRETMARK b@example.org",
+    ],
+)
+def test_bad_alert_recipient_stops_startup_without_echo(bad):
+    with pytest.raises(ValidationError) as caught:
+        make(**{**ALERTS_OK, "alert_emails": bad})
+    for text in (str(caught.value), repr(caught.value)):
+        assert "ALERT_EMAILS" in text
+        assert "SECRETMARK" not in text
+        assert "evil.test" not in text
+
+
+@pytest.mark.parametrize("missing, named", [("smtp_host", "SMTP_HOST"), ("alert_from", "ALERT_FROM")])
+def test_alerts_need_smtp_host_and_from(missing, named):
+    with pytest.raises(ValidationError, match=named):
+        make(**{**ALERTS_OK, missing: ""})
+
+
+def test_alert_from_must_be_a_bare_address():
+    with pytest.raises(ValidationError, match="ALERT_FROM"):
+        make(**{**ALERTS_OK, "alert_from": "AfterCare <a@x.org>"})
+
+
+def test_alert_thresholds_are_range_checked():
+    with pytest.raises(ValidationError, match="ALERT_FAILURE_RATE"):
+        make(**ALERTS_OK, alert_failure_rate=1.5)
+    with pytest.raises(ValidationError, match="ALERT_MIN_PUSHES"):
+        make(**ALERTS_OK, alert_min_pushes=0)
+
+
+def test_production_accepts_complete_alert_config():
+    assert make(**ALERTS_OK).environment == "production"
+    assert Settings(_env_file=None, database_url="postgresql://x/y_test", environment="development", **ALERTS_OK)
