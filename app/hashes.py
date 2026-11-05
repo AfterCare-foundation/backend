@@ -6,11 +6,12 @@
 import hashlib
 import re
 
-SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
-def is_sha256_hex(value: str) -> bool:
-    return bool(SHA256_HEX.match(value))
+def is_sha256_hex(value) -> bool:
+    # fullmatch: "$" would also accept a trailing newline.
+    return isinstance(value, str) and SHA256_HEX.fullmatch(value) is not None
 
 
 def sha256_bytes(data: bytes) -> str:

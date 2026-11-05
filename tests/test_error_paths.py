@@ -168,6 +168,13 @@ def _assert_clean_422(response, forbidden):
         assert value not in response.text
 
 
+def test_trailing_newline_is_refused_on_hashes_and_credentials(plain_client):
+    for field in ("et_hash", "device_credential"):
+        value = _subscribe_body()[field] + "\n"
+        r = plain_client.post("/subscribe", json=_subscribe_body(**{field: value}))
+        _assert_clean_422(r, [value.strip()])
+
+
 def test_validation_errors_do_not_echo_the_input(plain_client):
     # Almost-valid credential.
     r = plain_client.post("/subscribe", json=_subscribe_body(device_credential=ALMOST_CREDENTIAL))

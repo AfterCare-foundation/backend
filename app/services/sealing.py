@@ -9,19 +9,16 @@
 # module hold the key and the blob as arguments.
 
 import json
-import re
 from hashlib import sha256
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from app.hashes import is_sha256_hex
 from app.models import decode_payload
 from app.push_tokens import is_valid_push_token
 
 SEAL_ERROR_TEXT = "sealed push address could not be opened"
 SEALED_PLAINTEXT_BYTES = 256
-
-# fullmatch, not app.hashes.is_sha256_hex: "$" there also accepts a trailing newline.
-_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 class SealError(Exception):
@@ -29,14 +26,11 @@ class SealError(Exception):
         super().__init__(SEAL_ERROR_TEXT)
 
 
-def _is_hex64(value) -> bool:
-    return isinstance(value, str) and _HEX64.fullmatch(value) is not None
-
-
 def slot_hash(slot_secret_hex: str) -> str:
-    """SHA-256 of the 32 raw secret bytes, lowercase hex."""
-    if not _is_hex64(slot_secret_hex):
-        raise SealError()
+    """SHA-256 of the 32 raw secret bytes, lowercase hex.
+
+    The caller passes a value already checked by the request models (64 lowercase hex).
+    """
     return sha256(bytes.fromhex(slot_secret_hex)).hexdigest()
 
 
@@ -50,7 +44,7 @@ def _no_duplicate_keys(pairs):
 
 
 def _open(seal_key_hex, sealed_push):
-    if not _is_hex64(seal_key_hex):
+    if not is_sha256_hex(seal_key_hex):
         raise ValueError
     raw = decode_payload(sealed_push)
     plaintext = AESGCM(bytes.fromhex(seal_key_hex)).decrypt(raw[:12], raw[12:], None)
