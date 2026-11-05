@@ -189,6 +189,23 @@ Errors: a request that fails validation gets `422` with `{"detail": [{"loc": [..
 
 ---
 
+## HTTP API v2 (not used by the app yet)
+
+All routes are under `/v2`; v1 keeps working. `route_id`, `slot_secret` and `seal_key` are 64 lowercase hex characters; `sealed_push` and `payload` are exactly 380 Base64 characters. Bodies refuse unknown fields, and `route_id` is unique within every card list. Keys, sealing and test vectors: [docs/CRYPTO.md](docs/CRYPTO.md) section 4.
+
+| Route | Body | Answer |
+|---|---|---|
+| `POST /v2/slots` | `{route_id, slot_secret, sealed_push, new_install?}` | `200 {"status": "ok"}` for a join or a re-scan; `409 code_in_use` for a full or burned card |
+| `POST /v2/slots/reseal` | `{cards: [{route_id, slot_secret, sealed_push}]}` (1-100) | `200 {"status": "ok"}` |
+| `POST /v2/notify` | `{campaign_id, deliveries: [{route_id, slot_secret, seal_key, payload}]}` (1-100) | `200 {"status", "sent", "waiting"}`; `409 campaign_already_used`; `429 send_limit` (2 per day, 4 per 30 days per slot) |
+| `POST /v2/inbox` | `{cards: [{route_id, slot_secret}], first_open_today?, first_open_this_month?}` | `200 {"notifications": [{"id", "enc"}], "cards": [{"route_id", "connected"}]}` |
+| `POST /v2/inbox/confirm` | `{cards, ids}` (ids 1-200) | `200 {"status": "ok", "deleted": n}` |
+| `POST /v2/forget` | `{cards}` | `200 {"status": "ok"}` |
+
+Other answers: `403 unknown_card` when any card is not proven (wrong secret and unknown route look the same; nothing changes), `422` for invalid input (values are never echoed), `413 body_too_large`. A request that fails changes nothing.
+
+---
+
 ## Layout
 
 ```

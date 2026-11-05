@@ -208,3 +208,70 @@ async def run_notify(conn: asyncpg.Connection, body) -> dict:
         await stats.bump(conn, stats.NOTIFY_TAPS)
 
     return {"status": "ok", "sent": sent, "waiting": waiting}
+
+
+# Same cap as v1's inbox.
+MAX_MESSAGES_PER_FETCH = 200
+
+
+def _slot_arrays(cards, ns):
+    return [c.route_id for c in cards], ns
+
+
+async def fetch_inbox(conn: asyncpg.Connection, body) -> dict:
+    ns = await prove_cards(conn, body.cards)
+    routes, ns = _slot_arrays(body.cards, ns)
+    # "Oldest first" is by day, then by random id: the tables store no finer time (invariant 2).
+    rows = await conn.fetch(
+        """
+        SELECT m.id, m.payload FROM slot_mailbox m
+        JOIN unnest($1::text[], $2::smallint[]) AS p(route_id, n)
+          ON m.route_id = p.route_id AND m.n = p.n
+        ORDER BY m.created_date, m.id
+        LIMIT $3
+        """,
+        routes, ns, MAX_MESSAGES_PER_FETCH,
+    )
+    cards = []
+    for card, n in zip(body.cards, ns):
+        connected = await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM slots WHERE route_id = $1 AND n <> $2)", card.route_id, n
+        )
+        cards.append({"route_id": card.route_id, "connected": connected})
+    if body.first_open_today:
+        await stats.bump(conn, stats.FIRST_OPEN_TODAY)
+    if body.first_open_this_month:
+        await stats.bump(conn, stats.FIRST_OPEN_THIS_MONTH)
+    return {"notifications": [{"id": str(r["id"]), "enc": r["payload"]} for r in rows], "cards": cards}
+
+
+async def confirm_messages(conn: asyncpg.Connection, body) -> dict:
+    ns = await prove_cards(conn, body.cards)
+    routes, ns = _slot_arrays(body.cards, ns)
+    # Only rows of the proven slots, and only the listed ids.
+    result = await conn.execute(
+        """
+        DELETE FROM slot_mailbox m USING unnest($1::text[], $2::smallint[]) AS p(route_id, n)
+        WHERE m.route_id = p.route_id AND m.n = p.n AND m.id = ANY($3::uuid[])
+        """,
+        routes, ns, body.ids,
+    )
+    deleted = int(result.split()[-1])
+    await stats.bump(conn, stats.MESSAGES_COLLECTED, deleted)
+    return {"status": "ok", "deleted": deleted}
+
+
+async def forget_cards(conn: asyncpg.Connection, cards) -> None:
+    async with conn.transaction():
+        # Serialize with a concurrent join of the same card, which would otherwise
+        # not see the burn yet and fill the freed slot. Sorted, like every lock here.
+        for route_id in sorted(c.route_id for c in cards):
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", route_id)
+        ns = await prove_cards(conn, cards, lock=True)
+        for card, n in zip(cards, ns):
+            await conn.execute(
+                "INSERT INTO burned_routes (route_id) VALUES ($1) ON CONFLICT DO NOTHING", card.route_id
+            )
+            # The slot's mailbox goes with it (foreign key cascade). The partner's slot stays.
+            await conn.execute("DELETE FROM slots WHERE route_id = $1 AND n = $2", card.route_id, n)
+    await stats.bump(conn, stats.DELETE_REQUESTS)

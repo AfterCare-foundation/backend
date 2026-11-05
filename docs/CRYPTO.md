@@ -110,9 +110,9 @@ Every notification is sent immediately. There is no scheduling: when a test is r
 
 ---
 
-## 4. v2.1 routing (contract draft; endpoints not live yet)
+## 4. v2.1 routing (live on the server, not used by the app yet)
 
-v2.1 removes every phone identity from the server. Each card has two **slots** (the two people who scanned it). A slot is proven by a per-phone `slot_secret`. The phone's push address is stored only **sealed** (encrypted with a key the server never stores) and is opened only for the moment of a `/notify`. v1 (§1–§3) keeps working until the app has switched. This section is a draft: no endpoint below exists yet.
+v2.1 removes every phone identity from the server. Each card has two **slots** (the two people who scanned it). A slot is proven by a per-phone `slot_secret`. The phone's push address is stored only **sealed** (encrypted with a key the server never stores) and is opened only for the moment of a `/notify`. v1 (§1–§3) keeps working until the app has switched. The endpoints below exist on the server; no app uses them yet.
 
 Hex is lowercase, no `0x`, no colons.
 
@@ -146,7 +146,7 @@ The server accepts any key order; phones must use this one so the test vector re
 
 The token must pass the server's format rule (`app/push_tokens.py`). A token too long to fit 256 bytes can't be sealed: the JSON overhead is 27 bytes for `ios` and 31 for `android`, so the longest token that fits is 229 (ios) or 225 (android) characters. The ios format rule caps tokens at 200 anyway.
 
-### 4.3 Endpoints (planned, not live)
+### 4.3 Endpoints
 
 - `POST /v2/slots {route_id, slot_secret, sealed_push}` → `200` joined or re-scanned (same secret: sealed push replaced, expiry not extended); `409 code_in_use` for a full or burned card (identical answer). Optional `new_install: true` bumps a daily counter.
 - `POST /v2/slots/reseal {cards:[{route_id, slot_secret, sealed_push}]}` (≤ 100): new push token or language. Clears the slot's dead mark.

@@ -7,7 +7,14 @@ import asyncpg
 from fastapi import APIRouter, Depends
 
 from app.database import get_db
-from app.models import V2JoinRequest, V2NotifyRequest, V2ResealRequest
+from app.models import (
+    V2ConfirmRequest,
+    V2ForgetRequest,
+    V2InboxRequest,
+    V2JoinRequest,
+    V2NotifyRequest,
+    V2ResealRequest,
+)
 from app.services import v2_flow
 
 router = APIRouter()
@@ -28,3 +35,19 @@ async def reseal(body: V2ResealRequest, conn: asyncpg.Connection = Depends(get_d
 @router.post("/notify")
 async def notify(body: V2NotifyRequest, conn: asyncpg.Connection = Depends(get_db)):
     return await v2_flow.run_notify(conn, body)
+
+
+@router.post("/inbox")
+async def inbox(body: V2InboxRequest, conn: asyncpg.Connection = Depends(get_db)):
+    return await v2_flow.fetch_inbox(conn, body)
+
+
+@router.post("/inbox/confirm")
+async def inbox_confirm(body: V2ConfirmRequest, conn: asyncpg.Connection = Depends(get_db)):
+    return await v2_flow.confirm_messages(conn, body)
+
+
+@router.post("/forget")
+async def forget(body: V2ForgetRequest, conn: asyncpg.Connection = Depends(get_db)):
+    await v2_flow.forget_cards(conn, body.cards)
+    return {"status": "ok"}
