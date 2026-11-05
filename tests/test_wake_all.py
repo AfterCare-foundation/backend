@@ -10,7 +10,7 @@ import pytest
 from app import cron
 from app.services import push
 from app.services.push import PUSH_DEAD_TOKEN, PUSH_FAILED, PUSH_OK, wake_all
-from tests.conftest import push_token_for, sha256_hex, sql, subscribe
+from tests.conftest import payload_for, push_token_for, sha256_hex, sql, subscribe
 
 MARKER = "SECRET-MARKER-9137"
 
@@ -41,7 +41,7 @@ def _notify_all(client, n):
             "device_credential": sha256_hex("secret:alice"),
             "campaign_id": str(uuid4()),
             "deliveries": [
-                {"et_hash": sha256_hex(f"card:c{i}"), "encrypted_payload": f"ct-{i}"}
+                {"et_hash": sha256_hex(f"card:c{i}"), "encrypted_payload": payload_for(f"c{i}")}
                 for i in range(n)
             ],
         },

@@ -3,6 +3,9 @@
 # Expected shape of every API request body.
 # FastAPI rejects invalid JSON with 422 before our route code runs.
 
+import base64
+import binascii
+import re
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -11,7 +14,10 @@ from app.hashes import is_sha256_hex
 from app.push_tokens import is_valid_push_token
 
 CREDENTIAL_HEX = 64  # 256-bit secret, lowercase hex
-MAX_ENCRYPTED_PAYLOAD = 4096
+PAYLOAD_BYTES = 284  # 12-byte nonce + 256-byte padded plaintext + 16-byte GCM tag
+PAYLOAD_B64_CHARS = 380  # 284 bytes as padded standard Base64
+# Alphabet only, "=" only as the last one or two characters.
+_PAYLOAD_RE = re.compile(r"[A-Za-z0-9+/]{376}(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)")
 
 
 def require_hash(value: str) -> str:
@@ -82,11 +88,27 @@ class Delivery(BaseModel):
     encrypted_payload: str = Field(
         description=(
             "STI type encrypted on the phone with a key derived from THIS card's "
-            "raw token. Each contact needs its own ciphertext. Server never decrypts."
+            "raw token. Each contact needs its own ciphertext. Server never decrypts. "
+            "Always exactly 380 Base64 characters (284 bytes: nonce, 256 padded bytes, tag)."
         ),
-        min_length=1,
-        max_length=MAX_ENCRYPTED_PAYLOAD,
     )
+
+    @field_validator("encrypted_payload")
+    @classmethod
+    def validate_payload(cls, v: str) -> str:
+        # Length first: a huge value is refused before any regex or decoding.
+        # The message is fixed text: the payload must never be echoed or logged.
+        problem = ValueError(f"encrypted_payload must be {PAYLOAD_B64_CHARS} Base64 characters (one padded message)")
+        if len(v) != PAYLOAD_B64_CHARS or _PAYLOAD_RE.fullmatch(v) is None:
+            raise problem
+        try:
+            decoded = base64.b64decode(v, validate=True)
+        except (binascii.Error, ValueError):
+            raise problem from None
+        if len(decoded) != PAYLOAD_BYTES:
+            raise problem
+        return v
+
     @field_validator("et_hash")
     @classmethod
     def validate_hash(cls, v: str) -> str:

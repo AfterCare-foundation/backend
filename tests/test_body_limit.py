@@ -10,7 +10,7 @@ import logging
 
 from app.body_limit import MAX_REQUEST_BODY, LimitRequestBody
 from app.main import CatchUnexpectedErrors, app
-from tests.conftest import notify, sha256_hex, sql, subscribe, push_token_for
+from tests.conftest import notify, payload_for, sha256_hex, sql, subscribe, push_token_for
 
 TOO_LARGE = {"detail": "body_too_large"}
 
@@ -103,7 +103,7 @@ def test_worst_legal_notify_fits_under_the_cap(client):
         "device_credential": sha256_hex(f"secret:{sender}"),
         "campaign_id": "12345678-1234-4234-8234-123456789abc",
         "deliveries": [
-            {"et_hash": sha256_hex(f"card:c{i}"), "encrypted_payload": "A" * 380}
+            {"et_hash": sha256_hex(f"card:c{i}"), "encrypted_payload": payload_for(f"c{i}")}
             for i in range(100)
         ],
     }

@@ -7,6 +7,7 @@
 # connection if it fails.
 
 import asyncio
+import base64
 import hashlib
 import os
 from urllib.parse import unquote, urlsplit
@@ -157,10 +158,17 @@ def subscribe(client, *, device: str, card: str, platform: str = "ios", **extra)
     return body
 
 
+def payload_for(card: str) -> str:
+    """A valid encrypted_payload (380 Base64 chars = 284 bytes), unique and fixed per card."""
+    seed = hashlib.sha256(f"payload:{card}".encode()).digest()
+    raw = (seed * 9)[:284]
+    return base64.b64encode(raw).decode()
+
+
 def notify(client, *, device: str, card: str, campaign_id: str | None = None):
     delivery = {
         "et_hash": sha256_hex(f"card:{card}"),
-        "encrypted_payload": f"ciphertext-for-{card}",
+        "encrypted_payload": payload_for(card),
     }
     body = {
         "sender_push_id_hash": sha256_hex(f"push:{device}"),

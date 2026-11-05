@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from app import cron
 from app.database import get_db
 from app.main import app
-from tests.conftest import push_token_for, sha256_hex, subscribe
+from tests.conftest import payload_for, push_token_for, sha256_hex, subscribe
 
 SECRET = "SECRET-MARKER-aaa111"
 CAUSE_SECRET = "CAUSE-MARKER-bbb222"
@@ -187,7 +187,8 @@ def test_validation_errors_do_not_echo_the_input(plain_client):
     }
     r = plain_client.post("/notify", json=notify_body)
     _assert_clean_422(r, [long_payload])
-    assert r.json()["detail"][0]["type"] == "string_too_long"
+    assert r.json()["detail"][0]["type"] == "value_error"
+    assert "380 Base64 characters" in r.json()["detail"][0]["msg"]  # our fixed text survives
 
     # Wrong type.
     r = plain_client.post("/subscribe", json=_subscribe_body(push_token={"k": "WRONGTYPE-MARKER"}))
@@ -199,7 +200,7 @@ def test_validation_errors_do_not_echo_the_input(plain_client):
 
     # Unknown field is rejected; its value is not echoed.
     notify_body["deliveries"] = [
-        {"et_hash": sha256_hex("card:x"), "encrypted_payload": "x", "scheduled_at": "SCHEDULED-MARKER"}
+        {"et_hash": sha256_hex("card:x"), "encrypted_payload": payload_for("x"), "scheduled_at": "SCHEDULED-MARKER"}
     ]
     r = plain_client.post("/notify", json=notify_body)
     _assert_clean_422(r, ["SCHEDULED-MARKER"])
@@ -220,7 +221,7 @@ def test_uuid_errors_do_not_quote_the_input(plain_client):
         "sender_push_id_hash": base["push_id_hash"],
         "device_credential": base["device_credential"],
         "campaign_id": "12345678-1234-1234-1234-12345678901Q",
-        "deliveries": [{"et_hash": sha256_hex("card:x"), "encrypted_payload": "x"}],
+        "deliveries": [{"et_hash": sha256_hex("card:x"), "encrypted_payload": payload_for("x")}],
     }
     r = plain_client.post("/notify", json=notify_body)
     _assert_clean_422(r, ["901Q"])
@@ -229,7 +230,7 @@ def test_uuid_errors_do_not_quote_the_input(plain_client):
 
 def test_list_length_messages_are_kept(plain_client):
     # A count and a schema type are not input, so pydantic's message stays.
-    delivery = {"et_hash": sha256_hex("card:x"), "encrypted_payload": "x"}
+    delivery = {"et_hash": sha256_hex("card:x"), "encrypted_payload": payload_for("x")}
     notify_body = {
         "sender_push_id_hash": sha256_hex("push:x"),
         "device_credential": sha256_hex("secret:x"),

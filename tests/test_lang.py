@@ -99,6 +99,7 @@ def test_apns_payload_has_title_and_the_right_text(monkeypatch, caplog):
         def __init__(self, *a, **k): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *a): return False
+        async def aclose(self): pass
         async def post(self, url, **kw):
             seen.append(kw["json"])
             return httpx.Response(200)

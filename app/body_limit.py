@@ -1,9 +1,8 @@
 # app/body_limit.py
 #
 # Cap every request body; anything bigger is refused before pydantic or the
-# database see it. Sized for fixed-size messages (380 chars): 100 deliveries
-# are about 50 KB. A /notify using today's 4096-char payload limit could
-# exceed it; real payloads are far smaller, and that limit drops with padding.
+# database see it. Every payload is exactly 380 chars, so the largest legal
+# /notify (100 deliveries) is about 50 KB, well under the cap.
 
 MAX_REQUEST_BODY = 128 * 1024
 

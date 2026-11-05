@@ -3,7 +3,7 @@
 import json
 
 from app.cron import cleanup_expired_subscriptions
-from tests.conftest import notify, pull_inbox, sha256_hex, subscribe, waiting
+from tests.conftest import notify, payload_for, pull_inbox, sha256_hex, subscribe, waiting
 from tests.test_club_flow import _sql
 
 
@@ -101,7 +101,7 @@ def test_a_stats_failure_never_breaks_the_request(client, sent):
         subscribe(client, device="bob", card="pink")
         response, _ = notify(client, device="alice", card="pink")
         assert response.status_code == 200
-        assert waiting(client, device="bob") == ["ciphertext-for-pink"]
+        assert waiting(client, device="bob") == [payload_for("pink")]
     finally:
         _sql("ALTER TABLE daily_stats_off RENAME TO daily_stats")
 

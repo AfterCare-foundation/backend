@@ -153,7 +153,7 @@ All hashes are **64 lowercase hex characters** (SHA-256).
 
 | Method   | Path              | Purpose                                                                                                                                                                                                                           |
 | -------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET`    | `/health`         | Liveness and database: `200 {"status":"ok"}`, or `503 {"status":"unavailable"}` when the database does not answer within 2 s                                                                                                                                                                                                                          |
+| `GET`    | `/health`         | Liveness and database: `200 {"status":"ok"}`, or `503 {"status":"unavailable"}` when the database does not answer within 2 s                                                                                                      |
 | `POST`   | `/subscribe`      | Register this device on a scanned card. A code holds at most 2 devices; a third gets `409 code_in_use`. A device can add at most 30 new codes per UTC day, then `429`                                                             |
 | `DELETE` | `/subscribe`      | Erase this device (GDPR). Its codes are also closed for good (`burned_codes`, card hash only), so nobody new can take the freed slot; the other phone can still re-scan. Closed codes are forgotten after `SUBSCRIPTION_TTL_DAYS` |
 | `POST`   | `/notify`         | Store notifications in the contacts' mailboxes and wake their phones, immediately                                                                                                                                                 |
@@ -171,15 +171,17 @@ All hashes are **64 lowercase hex characters** (SHA-256).
   "deliveries": [
     {
       "et_hash": "<sha256 hex>",
-      "encrypted_payload": "<ciphertext for this card>"
+      "encrypted_payload": "<380 Base64 chars: ciphertext for this card>"
     },
     {
       "et_hash": "<sha256 hex>",
-      "encrypted_payload": "<ciphertext for this card>"
+      "encrypted_payload": "<380 Base64 chars: ciphertext for this card>"
     }
   ]
 }
 ```
+
+Every `encrypted_payload` must be **exactly 380 standard-Base64 characters** (a padded 284-byte message: 12-byte nonce, 256 bytes of padded ciphertext, 16-byte tag), so ciphertext length never reveals which STI a message is about. Anything else gets a `422` with a fixed message. Layout and test vector: [docs/CRYPTO.md](docs/CRYPTO.md).
 
 Errors: a request that fails validation gets `422` with `{"detail": [{"loc": [...], "type": "...", "msg": "..."}]}`. The submitted values are never echoed back, and a message pydantic would build from the input reads `Invalid value`. A request body over 128 KB gets `413` with `{"detail": "body_too_large"}`. An unexpected server error gets `500` with `{"detail": "internal_error"}`.
 

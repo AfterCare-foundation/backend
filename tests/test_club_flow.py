@@ -4,7 +4,7 @@
 from uuid import uuid4
 
 from app.services.push import PUSH_DEAD_TOKEN, PUSH_FAILED, PUSH_OK
-from tests.conftest import notify, push_token_for, sha256_hex, sql as _sql, subscribe, waiting
+from tests.conftest import notify, payload_for, push_token_for, sha256_hex, sql as _sql, subscribe, waiting
 
 
 def _multi_notify(client, *, device, cards, campaign_id):
@@ -15,7 +15,7 @@ def _multi_notify(client, *, device, cards, campaign_id):
             "device_credential": sha256_hex(f"secret:{device}"),
             "campaign_id": campaign_id,
             "deliveries": [
-                {"et_hash": sha256_hex(f"card:{c}"), "encrypted_payload": f"ciphertext-for-{c}"}
+                {"et_hash": sha256_hex(f"card:{c}"), "encrypted_payload": payload_for(c)}
                 for c in cards
             ],
         },
@@ -68,7 +68,7 @@ def test_two_devices_notify_excludes_sender(client, sent):
     assert response.json()["pushed"] == 1
 
     assert [call["push_token"] for call in sent] == [push_token_for("bob")]
-    assert waiting(client, device="bob") == ["ciphertext-for-pink"]
+    assert waiting(client, device="bob") == [payload_for("pink")]
     assert waiting(client, device="alice") == []  # the sender gets nothing
 
 
@@ -101,7 +101,7 @@ def test_wrong_device_credential_rejected(client):
             "sender_push_id_hash": sha256_hex("push:alice"),
             "device_credential": sha256_hex("secret:eve"),
             "campaign_id": str(uuid4()),
-            "deliveries": [{"et_hash": sha256_hex("card:pink"), "encrypted_payload": "x"}],
+            "deliveries": [{"et_hash": sha256_hex("card:pink"), "encrypted_payload": payload_for("pink")}],
         },
     )
     assert response.status_code == 403
@@ -130,7 +130,7 @@ def test_campaign_id_can_only_be_used_once(client, sent):
     assert again.status_code == 409
     assert again.json()["detail"] == "campaign_already_used"
     assert len(sent) == 1  # bob was not pushed twice
-    assert waiting(client, device="bob") == ["ciphertext-for-pink"]  # nor stored twice
+    assert waiting(client, device="bob") == [payload_for("pink")]  # nor stored twice
 
 
 def test_three_campaigns_in_a_day_succeed_and_the_fourth_is_blocked(client, sent):
@@ -244,7 +244,7 @@ def test_reinstalled_phone_keeps_its_slot_and_its_messages_via_update_push_id(cl
         "/inbox",
         json={"push_id_hash": sha256_hex("push:bob2"), "device_credential": sha256_hex("secret:bob")},
     )
-    assert [n["enc"] for n in inbox.json()["notifications"]] == ["ciphertext-for-pink"]
+    assert [n["enc"] for n in inbox.json()["notifications"]] == [payload_for("pink")]
 
 
 def test_a_stale_code_is_skipped_and_the_others_are_delivered(client, sent):
@@ -259,7 +259,7 @@ def test_a_stale_code_is_skipped_and_the_others_are_delivered(client, sent):
     assert body["contacts"] == 2
     assert body["skipped"] == [{"et_hash": sha256_hex("card:stranger"), "reason": "not_subscribed"}]
     assert sorted(c["push_token"] for c in sent) == sorted([push_token_for("bob"), push_token_for("dan")])
-    assert waiting(client, device="bob") == ["ciphertext-for-pink"]
+    assert waiting(client, device="bob") == [payload_for("pink")]
     assert waiting(client, device="erin") == []  # the skipped code got nothing
 
 
@@ -296,9 +296,9 @@ def test_one_failed_push_does_not_stop_the_rest_and_the_server_retries_it(client
     assert body["retrying"] == 1
 
     # Every message is already in its mailbox, whatever happened to the push.
-    assert waiting(client, device="bob") == ["ciphertext-for-pink"]
-    assert waiting(client, device="cara") == ["ciphertext-for-green"]
-    assert waiting(client, device="dan") == ["ciphertext-for-blue"]
+    assert waiting(client, device="bob") == [payload_for("pink")]
+    assert waiting(client, device="cara") == [payload_for("green")]
+    assert waiting(client, device="dan") == [payload_for("blue")]
 
     # Still broken: the dispatcher tries only the device that was not woken.
     calls.clear()
@@ -330,7 +330,7 @@ def test_all_pushes_failing_still_uses_one_slot_and_is_retried(client, monkeypat
     calls.clear()
     _run_dispatcher(client)
     assert calls == [push_token_for("bob")]
-    assert waiting(client, device="bob") == ["ciphertext-for-pink"]
+    assert waiting(client, device="bob") == [payload_for("pink")]
 
 
 def test_same_device_on_two_contacts_is_woken_once_and_gets_both_ciphertexts(client, sent):
@@ -342,7 +342,7 @@ def test_same_device_on_two_contacts_is_woken_once_and_gets_both_ciphertexts(cli
     assert body["contacts"] == 2  # both contacts count as handled
     assert len(sent) == 1
     # Nothing is dropped: a second STI for the same person must still arrive.
-    assert waiting(client, device="alice") == ["ciphertext-for-pink", "ciphertext-for-green"]
+    assert waiting(client, device="alice") == [payload_for("pink"), payload_for("green")]
 
 
 def test_separate_campaigns_both_deliver(client, sent):
@@ -355,7 +355,7 @@ def test_separate_campaigns_both_deliver(client, sent):
     second, _ = notify(client, device="bob", card="green")
     assert second.json()["pushed"] == 1
     assert len(sent) == 2
-    assert waiting(client, device="alice") == ["ciphertext-for-pink", "ciphertext-for-green"]
+    assert waiting(client, device="alice") == [payload_for("pink"), payload_for("green")]
 
 
 def test_scheduled_at_is_rejected(client, sent):
@@ -371,7 +371,7 @@ def test_scheduled_at_is_rejected(client, sent):
             "device_credential": sha256_hex("secret:alice"),
             "campaign_id": str(uuid4()),
             "deliveries": [
-                {"et_hash": sha256_hex("card:pink"), "encrypted_payload": "x", "scheduled_at": later}
+                {"et_hash": sha256_hex("card:pink"), "encrypted_payload": payload_for("pink"), "scheduled_at": later}
             ],
         },
     )
@@ -392,7 +392,7 @@ def test_dead_token_is_marked_and_the_message_still_waits(client, monkeypatch):
     assert _sql(f"SELECT dead_since IS NOT NULL FROM token_subscriptions WHERE push_id_hash = '{bob}'") == "t"
     assert _sql(f"SELECT dead_since IS NOT NULL FROM token_subscriptions WHERE push_id_hash = '{alice}'") == "f"
     # The message does not depend on the token: it is in the mailbox.
-    assert waiting(client, device="bob") == ["ciphertext-for-pink"]
+    assert waiting(client, device="bob") == [payload_for("pink")]
 
 
 def test_rescan_clears_the_dead_mark(client, monkeypatch):
@@ -416,7 +416,7 @@ def test_dispatcher_does_not_call_a_dead_token(client, monkeypatch):
     _run_dispatcher(client)
 
     assert calls == []
-    assert waiting(client, device="bob") == ["ciphertext-for-pink"]
+    assert waiting(client, device="bob") == [payload_for("pink")]
 
 
 def test_dispatcher_stops_retrying_a_wake_up_after_about_a_day(client, monkeypatch):
@@ -430,7 +430,7 @@ def test_dispatcher_stops_retrying_a_wake_up_after_about_a_day(client, monkeypat
     _run_dispatcher(client)
 
     assert calls == []
-    assert waiting(client, device="bob") == ["ciphertext-for-pink"]  # still collectable
+    assert waiting(client, device="bob") == [payload_for("pink")]  # still collectable
 
 
 def test_cleanup_wipes_long_dead_tokens_but_keeps_the_subscription_and_the_slot(client):
