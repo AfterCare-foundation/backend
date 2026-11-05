@@ -14,6 +14,7 @@ from app.config import settings
 from app.services import stats
 from app.services.push import PUSH_DEAD_TOKEN, PUSH_OK, send_push, wake_all
 from app.services.tokens import mark_dead
+from app.services.v2_flow import SEND_WINDOW_DAYS
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +117,39 @@ async def cleanup_expired_subscriptions():
                 settings.mailbox_ttl_days,
             )
             await stats.bump(conn, stats.MESSAGES_EXPIRED, int(result.split()[-1]))
+
+            # v2 tables (invariant 5). Messages first, so an expiring slot's messages are
+            # counted here rather than silently removed by the foreign key cascade.
+            result = await conn.execute(
+                """
+                DELETE FROM slot_mailbox
+                WHERE created_date < CURRENT_DATE - $1::int
+                   OR (route_id, n) IN (SELECT route_id, n FROM slots WHERE created_date < CURRENT_DATE - $2::int)
+                """,
+                settings.mailbox_ttl_days,
+                settings.subscription_ttl_days,
+            )
+            await stats.bump(conn, stats.MESSAGES_EXPIRED, int(result.split()[-1]))
+
+            result = await conn.execute(
+                "DELETE FROM slots WHERE created_date < CURRENT_DATE - $1::int",
+                settings.subscription_ttl_days,
+            )
+            if int(result.split()[-1]) > 0:
+                logger.info("TTL cleanup: deleted %s expired slot(s)", result.split()[-1])
+            await stats.bump(conn, stats.SLOTS_EXPIRED, int(result.split()[-1]))
+
+            # By now the partner's slot, created before the burn, has expired too.
+            await conn.execute(
+                "DELETE FROM burned_routes WHERE burned_date < CURRENT_DATE - $1::int",
+                settings.subscription_ttl_days,
+            )
+
+            # A campaign older than the send window can't pass the window counter anyway.
+            await conn.execute(
+                "DELETE FROM used_campaigns WHERE used_date < CURRENT_DATE - $1::int",
+                SEND_WINDOW_DAYS,
+            )
 
             campaign_cutoff = datetime.now(timezone.utc) - timedelta(days=settings.notify_rate_limit_days)  # campaigns only matter inside the rate-limit window
             await conn.execute(

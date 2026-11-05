@@ -167,12 +167,14 @@ Answers (`detail` is fixed text and never quotes input):
 | 429 | `send_limit` | A sender slot is over its limit. |
 | 422 | (validation list) | Validation failed. Values are never echoed. |
 | 413 | `body_too_large` | Request body over the size cap. |
+| 503 | `busy` | The server is refusing new cards or notifies for the rest of this hour (global limit). Nothing changed; retry later. |
 
 ### 4.4 Phone-side rules
 
 - Derive `slot_secret` as in §4.1.
 - Send scans one at a time as they happen, never batched: rows written in one transaction sit together in a backup.
 - A `409` to a resent `campaign_id` means the earlier send went through.
+- On `503 busy`, nothing was stored: retry later with the same body and the same `campaign_id`.
 - Call `/v2/slots/reseal` when the push token or language changes.
 - Send the usage booleans at most once per day / month.
 - Use a fresh random 12-byte nonce for every seal and every message. Both phones on a card share `seal_key` and `msg_key`, so a reused nonce breaks AES-GCM. The vector nonces below are for tests only.

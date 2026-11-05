@@ -54,6 +54,11 @@ class Settings(BaseSettings):
     # How long a notification waits in the recipient's mailbox for the app to fetch it.
     mailbox_ttl_days: int = 30
 
+    # v2 global circuit breakers (per process, per clock hour). Set well above
+    # real peak; the founders tune them. Over the limit the route answers 503 busy.
+    breaker_new_slots_per_hour: int = 1000
+    breaker_notifies_per_hour: int = 500
+
     notify_rate_limit_days: int = 30
     notify_max_campaigns: int = 6
     notify_max_campaigns_per_day: int = 3  # rolling 24 hours
