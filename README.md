@@ -28,7 +28,7 @@ A subscription whose push token Apple or Google report as dead (app uninstalled,
 
 Subscriptions expire after **180 days** (`SUBSCRIPTION_TTL_DAYS`) and are deleted automatically. The clock starts at the first scan and a re-scan does not extend it. The value is a single setting, so it is easy to change; a change applies to existing rows too, because expiry is `created_date` plus this number.
 
-**Usage statistics.** Counters are bumped as things happen (new devices, codes joined, pairings completed, Notify taps, messages sent and collected, pushes ok/failed/dead, delete requests, expiries) and the daily cleanup job also records snapshots (active codes, active devices, waiting messages). Read them with SQL, for example monthly totals: `SELECT date_trunc('month', day) AS month, metric, SUM(value) FROM daily_stats GROUP BY 1, 2 ORDER BY 1, 2;` (use `MAX(value)` for the three snapshot metrics instead of `SUM`). A failure in counting is logged and never affects a request.
+**Usage statistics.** Counters are bumped as things happen (new devices, codes joined, pairings completed, Notify taps, messages sent and collected, pushes ok/failed/dead, delete requests, expiries) and the daily cleanup job also records snapshots (active codes, active devices, waiting messages). **Publish only from the `published_stats` view; the raw table is for the team.** To publish, run `SELECT * FROM published_stats ORDER BY month, metric;`. The view shows only months that have ended, sums event metrics, takes the month's `MAX` for the three snapshot metrics, and leaves out any value below 5 (left out, not shown as 0). It is monthly only: publishing weeks as well would let a left-out value be recovered by subtraction (month total minus the published weeks), so weekly numbers would need a separate decision. For internal use only, the raw monthly totals: `SELECT date_trunc('month', day) AS month, metric, SUM(value) FROM daily_stats GROUP BY 1, 2 ORDER BY 1, 2;` (use `MAX(value)` for the three snapshot metrics instead of `SUM`). A failure in counting is logged and never affects a request.
 
 The infection name (gonorrhoea, syphilis, HIV, Mpox, HPV, …) is chosen in the **app** at notify time. The card is not tied to an STI. The phone should encrypt that choice; the lock-screen text is always generic and the push carries **no ciphertext** (the app fetches its messages itself): _You have a new message. Open the app to read it._
 
@@ -139,7 +139,7 @@ Procfile and `.python-version` are all it needs. Set `ENVIRONMENT=development`, 
 
 Push has two modes. With `PUSH_STUB_MODE=true` pushes are only logged and nobody's phone buzzes; messages still land in the mailbox, so an app can already fetch them. For real iOS push (TestFlight builds) set `PUSH_STUB_MODE=false`, `APNS_PRODUCTION=true`, `APNS_BUNDLE_ID`, `APNS_KEY_ID`, `APNS_TEAM_ID` and `APNS_KEY` (the `.p8` text; keep the file itself out of every repo). A failed push is logged as `APNs push failed: status=… reason=…`, with Apple's reason word and never the token.
 
-Order matters when a migration and the code depend on each other. Migration 004 creates the mailbox and drops the old retry queue, so run it right before deploying the code that uses it. Migration 008 (v2.1 routing tables) is additive: it only creates new tables and may run before the code that uses them.
+Order matters when a migration and the code depend on each other. Migration 004 creates the mailbox and drops the old retry queue, so run it right before deploying the code that uses it. Migration 008 (v2.1 routing tables) is additive: it only creates new tables and may run before the code that uses them. Migration 010 (`published_stats` view) only creates a view the code doesn't use, so it can be applied to Scalingo at any time, before or after the code.
 
 Production must use **HTTPS**. The device credential is sent on each mutating request; it is a bearer secret.
 
@@ -214,7 +214,7 @@ app/main.py              FastAPI app, logging, no access log
 app/routes/              HTTP handlers
 app/services/            Device proof, rate limits, notify flow, push (stub/APNs/FCM)
 app/cron.py              Wake-up retries + daily cleanup (v2 wake retries: app/services/v2_retry.py, in memory only)
-migrations/                SQL, applied in order (001 schema, 002 drops campaign_contacts, 003 dead_since, 004 mailbox, 005 device lang, 006 burned codes, 007 daily stats, 008 v2.1 routing tables, 009 v2 cleanup indexes)
+migrations/                SQL, applied in order (001 schema, 002 drops campaign_contacts, 003 dead_since, 004 mailbox, 005 device lang, 006 burned codes, 007 daily stats, 008 v2.1 routing tables, 009 v2 cleanup indexes, 010 published monthly stats view)
 docs/CRYPTO.md           What the app must do so both sides agree (hashing, encryption)
 pyproject.toml, uv.lock  Dependencies (ranges) and the exact pinned versions
 ```
