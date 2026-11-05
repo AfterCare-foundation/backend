@@ -8,7 +8,7 @@ import binascii
 import re
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 from app.hashes import is_sha256_hex
 from app.push_tokens import is_valid_push_token
@@ -214,3 +214,112 @@ class UpdatePushIdRequest(BaseModel):
         if not is_valid_push_token(self.new_platform, self.new_push_token):
             raise ValueError("new_push_token does not match the platform's format")
         return self
+
+
+# ---------------------------------------------------------------------------
+# v2.1 request bodies (docs/CRYPTO.md section 4). Every error text is fixed:
+# the field name is a constant, the value is never part of the message.
+# ---------------------------------------------------------------------------
+
+
+def require_hex64(field: str, v) -> str:
+    if not is_sha256_hex(v):
+        raise ValueError(f"{field} must be 64 lowercase hex characters")
+    return v
+
+
+def require_blob(field: str, v) -> str:
+    try:
+        decode_payload(v)
+    except ValueError:
+        raise ValueError(f"{field} must be {PAYLOAD_B64_CHARS} Base64 characters (one padded message)") from None
+    return v
+
+
+def _require_unique_routes(items) -> None:
+    routes = [item.route_id for item in items]
+    if len(set(routes)) != len(routes):
+        raise ValueError("route_id must be unique within a request")
+
+
+class _V2Model(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class V2Card(_V2Model):
+    route_id: str
+    slot_secret: str
+
+    @field_validator("route_id", "slot_secret")
+    @classmethod
+    def validate_hex(cls, v, info):
+        return require_hex64(info.field_name, v)
+
+
+class V2SealedCard(V2Card):
+    sealed_push: str
+
+    @field_validator("sealed_push")
+    @classmethod
+    def validate_sealed(cls, v):
+        return require_blob("sealed_push", v)
+
+
+class V2JoinRequest(V2SealedCard):
+    new_install: StrictBool = False
+
+
+class V2ResealRequest(_V2Model):
+    cards: list[V2SealedCard] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_unique(self):
+        _require_unique_routes(self.cards)
+        return self
+
+
+class V2Delivery(V2Card):
+    seal_key: str
+    payload: str
+
+    @field_validator("seal_key")
+    @classmethod
+    def validate_seal_key(cls, v):
+        return require_hex64("seal_key", v)
+
+    @field_validator("payload")
+    @classmethod
+    def validate_payload(cls, v):
+        return require_blob("payload", v)
+
+
+class V2NotifyRequest(_V2Model):
+    campaign_id: UUID
+    deliveries: list[V2Delivery] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_unique(self):
+        _require_unique_routes(self.deliveries)
+        return self
+
+
+class V2CardsRequest(_V2Model):
+    cards: list[V2Card] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_unique(self):
+        _require_unique_routes(self.cards)
+        return self
+
+
+class V2InboxRequest(V2CardsRequest):
+    first_open_today: StrictBool = False
+    first_open_this_month: StrictBool = False
+
+
+class V2ConfirmRequest(V2CardsRequest):
+    ids: list[UUID] = Field(min_length=1, max_length=200)
+
+
+class V2ForgetRequest(V2CardsRequest):
+    pass

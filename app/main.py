@@ -13,7 +13,7 @@ from app.body_limit import LimitRequestBody
 import app.database as database
 from app.config import settings
 from app.database import init_db, close_db
-from app.routes import subscribe, notify, push_id, inbox
+from app.routes import subscribe, notify, push_id, inbox, v2
 from app import cron
 from app.services import push
 
@@ -85,6 +85,7 @@ app.include_router(subscribe.router)
 app.include_router(notify.router)
 app.include_router(push_id.router)
 app.include_router(inbox.router)
+app.include_router(v2.router, prefix="/v2")
 
 
 @app.middleware("http")

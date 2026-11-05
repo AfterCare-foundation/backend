@@ -16,6 +16,10 @@ import asyncpg
 logger = logging.getLogger(__name__)
 
 # Events (a number added each time it happens)
+FIRST_OPEN_TODAY = "first_open_today"              # v2: a phone says it opened the app for the first time today
+FIRST_OPEN_THIS_MONTH = "first_open_this_month"  # v2: ... this month
+NEW_INSTALLS = "new_installs"                    # v2: a phone says this is its first install
+SLOTS_JOINED = "slots_joined"                    # v2: a slot is created on a card
 DEVICES_NEW = "devices_new"                      # first time a device registers
 CODES_JOINED = "codes_joined"                    # a device joins a code
 PAIRINGS_COMPLETED = "pairings_completed"        # a code reaches its second device

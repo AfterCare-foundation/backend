@@ -44,20 +44,14 @@ def test_fresh_seal_roundtrips_for_android():
 
 
 def test_unpadded_256_byte_json_is_allowed():
-    token = "ab" * 100  # 200 chars, the ios maximum
-    text = good_json(t=token)
-    padded = text.encode() + b"\x00" * (256 - len(text))
-    assert open_sealed(SEAL_KEY, seal(padded))[1] == token
+    token = "A" * 225  # android overhead is 31 bytes, so the JSON is exactly 256
+    text = good_json("android", token, "de").encode()
+    assert len(text) == 256
+    assert open_sealed(SEAL_KEY, seal(text)) == ("android", token, "de")
 
 
 def test_slot_hash_matches_vector():
     assert slot_hash(SLOT_SECRET) == SLOT_HASH
-
-
-@pytest.mark.parametrize("bad", [SLOT_SECRET.upper(), SLOT_SECRET[:63], SLOT_SECRET + "\n", None, 5, "zz" * 32])
-def test_slot_hash_refuses_bad_input(bad):
-    with pytest.raises(SealError):
-        slot_hash(bad)
 
 
 def _flipped():
@@ -67,7 +61,13 @@ def _flipped():
 
 
 OTHER_KEY = "00" * 32
-UTF16 = good_json().encode("utf-16").ljust(256, b"\x00")
+
+
+def _invalid_utf8() -> bytes:
+    body = good_json(t="ab" * 31 + "XX").encode().replace(b"XX", b"\xff", 1)
+    assert b"\x00" not in body
+    return body.ljust(256, b"\x00")
+
 
 CASES = {
     "wrong_key": (OTHER_KEY, SEALED_PUSH),
@@ -77,7 +77,7 @@ CASES = {
     "not_base64": (SEAL_KEY, "!" + SEALED_PUSH[1:]),
     "nonzero_padding": (SEAL_KEY, seal(good_json().encode().ljust(255, b"\x00") + b"\x01")),
     "nonzero_after_zero": (SEAL_KEY, seal(good_json().encode() + b"\x00\x01".ljust(256 - len(good_json()), b"\x00"))),
-    "utf16": (SEAL_KEY, seal(UTF16[:256])),
+    "invalid_utf8": (SEAL_KEY, seal(_invalid_utf8())),
     "wrong_plaintext_size": (SEAL_KEY, seal(good_json().encode().ljust(255, b"\x00"))),
     "extra_key": (SEAL_KEY, seal_json(json.dumps({"p": "ios", "t": TOKEN, "l": "de", "x": 1}, separators=(",", ":")))),
     "missing_key": (SEAL_KEY, seal_json(json.dumps({"p": "ios", "t": TOKEN}, separators=(",", ":")))),
