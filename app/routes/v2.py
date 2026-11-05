@@ -4,7 +4,7 @@
 # in app/services/v2_flow.py.
 
 import asyncpg
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from app.database import get_db
 from app.models import (
@@ -15,7 +15,7 @@ from app.models import (
     V2NotifyRequest,
     V2ResealRequest,
 )
-from app.services import v2_flow
+from app.services import breakers, stats, v2_flow
 
 router = APIRouter()
 
@@ -34,7 +34,20 @@ async def reseal(body: V2ResealRequest, conn: asyncpg.Connection = Depends(get_d
 
 @router.post("/notify")
 async def notify(body: V2NotifyRequest, conn: asyncpg.Connection = Depends(get_db)):
-    return await v2_flow.run_notify(conn, body)
+    # Reserve a unit before any work, give it back unless the notify was accepted.
+    hour = breakers.notifies.try_acquire()
+    if hour is None:
+        if breakers.notifies.trip():
+            await stats.bump(conn, stats.BREAKER_TRIPS)
+        raise HTTPException(status_code=503, detail="busy")
+    accepted = False
+    try:
+        result = await v2_flow.run_notify(conn, body)
+        accepted = True
+        return result
+    finally:
+        if not accepted:
+            breakers.notifies.release(hour)
 
 
 @router.post("/inbox")

@@ -14,7 +14,7 @@ import logging
 import asyncpg
 from fastapi import HTTPException
 
-from app.services import stats, v2_retry
+from app.services import breakers, stats, v2_retry
 from app.services.push import PUSH_DEAD_TOKEN, PUSH_FAILED, PUSH_OK, send_push, wake_all
 from app.services.sealing import SealError, open_sealed, slot_hash
 
@@ -44,6 +44,10 @@ WHERE route_id = $1 AND n = $2
   AND (sends_window_start IS NULL OR sends_window_start <= CURRENT_DATE - $5::int OR sends_window_count < $4::int)
 RETURNING n
 """
+
+
+class _Busy(Exception):
+    """The global new-slot limit is reached."""
 
 
 def unknown_card() -> HTTPException:
@@ -79,40 +83,55 @@ async def join_slot(conn: asyncpg.Connection, body) -> None:
     joined = False
     pairing = False
     hashed = slot_hash(body.slot_secret)
-    async with conn.transaction():
-        # Two scans of one card run one after the other.
-        await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", body.route_id)
+    try:
+        async with conn.transaction():
+            # Two scans of one card run one after the other.
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", body.route_id)
 
-        # Re-scan of your own slot comes first, even on a burned card (as in v1).
-        # created_date is left alone: a re-scan does not extend expiry.
-        rescanned = await conn.fetchval(
-            """
-            UPDATE slots SET sealed_push = $3, dead_since = NULL
-            WHERE route_id = $1 AND slot_hash = $2
-            RETURNING n
-            """,
-            body.route_id, hashed, body.sealed_push,
-        )
-        if rescanned is None:
-            if await conn.fetchval("SELECT 1 FROM burned_routes WHERE route_id = $1", body.route_id):
-                raise code_in_use()
-            if await conn.fetchval("SELECT 1 FROM slots WHERE slot_hash = $1", hashed):
-                raise code_in_use()  # the hash is on another route
-            taken = {r["n"] for r in await conn.fetch("SELECT n FROM slots WHERE route_id = $1", body.route_id)}
-            if len(taken) >= MAX_SLOTS_PER_CARD:
-                raise code_in_use()
-            free_n = 1 if 1 not in taken else 2
-            try:
-                async with conn.transaction():
-                    await conn.execute(
-                        "INSERT INTO slots (route_id, n, slot_hash, sealed_push) VALUES ($1, $2, $3, $4)",
-                        body.route_id, free_n, hashed, body.sealed_push,
-                    )
-            except asyncpg.UniqueViolationError:
-                # Two different routes with one hash hold different advisory locks.
-                raise code_in_use() from None
-            joined = True
-            pairing = len(taken) == 1
+            # Re-scan of your own slot comes first, even on a burned card (as in v1).
+            # created_date is left alone: a re-scan does not extend expiry.
+            rescanned = await conn.fetchval(
+                """
+                UPDATE slots SET sealed_push = $3, dead_since = NULL
+                WHERE route_id = $1 AND slot_hash = $2
+                RETURNING n
+                """,
+                body.route_id, hashed, body.sealed_push,
+            )
+            if rescanned is None:
+                # A re-scan is not a new slot, so only a real join is counted. The unit is
+                # reserved here and given back unless the INSERT succeeds.
+                hour = breakers.new_slots.try_acquire()
+                if hour is None:
+                    raise _Busy
+                try:
+                    if await conn.fetchval("SELECT 1 FROM burned_routes WHERE route_id = $1", body.route_id):
+                        raise code_in_use()
+                    if await conn.fetchval("SELECT 1 FROM slots WHERE slot_hash = $1", hashed):
+                        raise code_in_use()  # the hash is on another route
+                    taken = {r["n"] for r in await conn.fetch("SELECT n FROM slots WHERE route_id = $1", body.route_id)}
+                    if len(taken) >= MAX_SLOTS_PER_CARD:
+                        raise code_in_use()
+                    free_n = 1 if 1 not in taken else 2
+                    try:
+                        async with conn.transaction():
+                            await conn.execute(
+                                "INSERT INTO slots (route_id, n, slot_hash, sealed_push) VALUES ($1, $2, $3, $4)",
+                                body.route_id, free_n, hashed, body.sealed_push,
+                            )
+                    except asyncpg.UniqueViolationError:
+                        # Two different routes with one hash hold different advisory locks.
+                        raise code_in_use() from None
+                    joined = True
+                    pairing = len(taken) == 1
+                finally:
+                    if not joined:
+                        breakers.new_slots.release(hour)
+
+    except _Busy:
+        if breakers.new_slots.trip():
+            await stats.bump(conn, stats.BREAKER_TRIPS)
+        raise HTTPException(status_code=503, detail="busy") from None
 
     if joined:
         await stats.bump(conn, stats.SLOTS_JOINED)

@@ -120,6 +120,7 @@ See `.env.example`. Important flags:
 | `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_BUNDLE_ID`, `APNS_PRODUCTION` | Apple push settings. `APNS_PRODUCTION=true` for TestFlight and App Store builds; required, with the key ID and team ID, when `ENVIRONMENT=production`.                                                                               |
 | `APNS_KEY` / `APNS_KEY_FILE`                                       | The `.p8` key: its text in `APNS_KEY` (for hosts without secret files), or a file path. Never commit it.                                                                                                                             |
 | `MAILBOX_TTL_DAYS`                                                 | Days a notification waits for the app to fetch it (default 30).                                                                                                                                                                      |
+| `BREAKER_NEW_SLOTS_PER_HOUR`, `BREAKER_NOTIFIES_PER_HOUR`          | v2 circuit breakers: most new cards and most accepted notifies per clock hour, per process (defaults 1000 and 500). Over the limit the route answers `503 busy`. Set well above real peak; the founders tune them. |
 | `RUN_BACKGROUND_JOBS`                                              | Wake-up retries (every 15 minutes) and the daily cleanup in this process. v2 wake-ups that fail are retried from memory for about a day (a restart drops the pending retries; the message stays in the mailbox). Cleanup deletes expired subscriptions and v2 slots (180 days), v2 mailbox rows, burned routes and used campaigns (`SUBSCRIPTION_TTL_DAYS`), erases long-dead push tokens and deletes unfetched mailbox messages (`MAILBOX_TTL_DAYS`). |
 | `SUBSCRIPTION_TTL_DAYS`                                            | Days a card scan is kept (default 180).                                                                                                                                                                                              |
 | `MAX_SUBSCRIPTIONS_PER_DAY`                                        | New connections one device may add per UTC day (default 30).                                                                                                                                                                         |
@@ -202,7 +203,7 @@ All routes are under `/v2`; v1 keeps working. `route_id`, `slot_secret` and `sea
 | `POST /v2/inbox/confirm` | `{cards, ids}` (ids 1-200) | `200 {"status": "ok", "deleted": n}` |
 | `POST /v2/forget` | `{cards}` | `200 {"status": "ok"}` |
 
-Other answers: `403 unknown_card` when any card is not proven (wrong secret and unknown route look the same; nothing changes), `422` for invalid input (values are never echoed), `413 body_too_large`. A request that fails changes nothing.
+Other answers: `403 unknown_card` when any card is not proven (wrong secret and unknown route look the same; nothing changes), `422` for invalid input (values are never echoed), `413 body_too_large`, `503 busy` (the global hourly limit on new cards or notifies is reached; retry later with the same body; a re-scan of an existing card is never refused). A request that fails changes nothing.
 
 ---
 

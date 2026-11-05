@@ -15,7 +15,7 @@ from app.config import settings
 from app.database import init_db, close_db
 from app.routes import subscribe, notify, push_id, inbox, v2
 from app import cron
-from app.services import push, v2_retry
+from app.services import breakers, push, v2_retry
 
 # Status and our own messages only. No request bodies, no client IPs.
 logging.basicConfig(
@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     logger.info("Starting AfterCare backend")
     await init_db()
+    breakers.reset_all()
 
     dispatcher_task = None
     cleanup_task = None
