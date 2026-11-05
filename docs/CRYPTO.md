@@ -107,3 +107,83 @@ The push does **not** carry the ciphertext (no `enc`, no `more`). It only wakes 
 ```
 
 Every notification is sent immediately. There is no scheduling: when a test is reliable again is a clinical question that the recipient's clinic answers, so the server has no timing logic. A delivery with a `scheduled_at` (or any other unknown field) is rejected with `422`. Response: `{"status": "ok", "pushed": n, "retrying": n, "contacts": n, "skipped": [{"et_hash": "...", "reason": "not_subscribed" | "no_recipient"}]}`. Deliveries for codes the sender is not subscribed to are skipped, not rejected; the rest go out.
+
+---
+
+## 4. v2.1 routing (contract draft; endpoints not live yet)
+
+v2.1 removes every phone identity from the server. Each card has two **slots** (the two people who scanned it). A slot is proven by a per-phone `slot_secret`. The phone's push address is stored only **sealed** (encrypted with a key the server never stores) and is opened only for the moment of a `/notify`. v1 (§1–§3) keeps working until the app has switched. This section is a draft: no endpoint below exists yet.
+
+Hex is lowercase, no `0x`, no colons.
+
+### 4.1 Keys
+
+All keys come from the card's 16-byte `TOKEN` with HKDF-SHA256 (RFC 5869): IKM = `TOKEN` (the 16 raw bytes), salt absent, which RFC 5869 defines as 32 zero bytes (HashLen), output length 32 bytes, and one `info` label (UTF-8, no terminator) per output.
+
+| Value | `info` | Use |
+|---|---|---|
+| `route_id` | `aftercare/v2/route` | Sent as 64 hex. Replaces `et_hash`. |
+| `seal_key` | `aftercare/v2/seal` | 64 hex. Sent only inside `/notify`, never stored by the server. |
+| `msg_key` | `aftercare/v2/msg` | Never leaves the phones. Message payloads use it instead of v1's `enc_key`, with the same padded v2 message plaintext as §2. |
+
+`slot_secret` is 32 bytes per phone per card, sent as 64 hex. The server stores only `SHA-256` of the 32 raw bytes (`slot_hash`, 64 hex). Recommended derivation (phone side):
+
+```
+slot_secret = HKDF-SHA256(IKM = install_secret, salt = route_id bytes, info = "aftercare/v2/slot")
+```
+
+`install_secret` is 32 random bytes kept in the Keychain/Keystore. The salt is the **32 raw bytes** of `route_id`, not its 64-character hex string. The secret survives a reinstall (Keychain) and two cards still can't be linked.
+
+### 4.2 Sealed push address
+
+Plaintext is UTF-8 JSON with no whitespace (`separators=(",",":")`), keys in the order `p`, `t`, `l`:
+
+```json
+{"p":"ios"|"android","t":"<push token>","l":"en"|"de"}
+```
+
+The server accepts any key order; phones must use this one so the test vector reproduces. The JSON is zero-padded (`0x00`) to **exactly 256 bytes**. Cipher: AES-256-GCM with `seal_key`, a fresh random 12-byte nonce, no AAD. `sealed_push` = standard Base64 (with `=` padding) of `nonce || ciphertext || tag` = 12 + 256 + 16 = 284 bytes = always **380 characters**, the same size as a message, so every opaque value looks alike.
+
+The token must pass the server's format rule (`app/push_tokens.py`). A token too long to fit 256 bytes can't be sealed: the JSON overhead is 27 bytes for `ios` and 31 for `android`, so the longest token that fits is 229 (ios) or 225 (android) characters. The ios format rule caps tokens at 200 anyway.
+
+### 4.3 Endpoints (planned, not live)
+
+- `POST /slots {route_id, slot_secret, sealed_push}` → `200` joined or re-scanned (same secret: sealed push replaced, expiry not extended); `409 code_in_use` for a full or burned card (identical answer). Optional `new_install: true` bumps a daily counter.
+- `POST /slots/reseal {cards:[{route_id, slot_secret, sealed_push}]}` (≤ 100): new push token or language. Clears the slot's dead mark.
+- `POST /notify {campaign_id, deliveries:[{route_id, slot_secret, seal_key, payload}]}`: unique `route_id`s, ≤ 100 deliveries, exact lengths. One transaction claims the campaign id, checks each sender slot by (`route_id`, `slot_hash`), bumps its send counters (`429` when over the per-card limit: **2 per day and 4 per 30 days per slot**), and stores a mailbox row for the other slot if there is one. After commit, it opens each recipient's seal and wakes it. Response `{status, sent, waiting}`. `409 campaign_already_used` on a reused campaign id: the app treats it as "already sent".
+- `POST /inbox {cards:[{route_id, slot_secret}], first_open_today?, first_open_this_month?}` → `{notifications:[{id, enc}], cards:[{route_id, connected}]}`. The two optional booleans bump daily counters only.
+- `POST /inbox/confirm {cards:[…], ids:[…]}`: deletes only ids that belong to the proven slots.
+- `POST /forget {cards:[…]}`: burns each route and deletes each slot (its mailbox cascades).
+
+### 4.4 Phone-side rules
+
+- Derive `slot_secret` as in §4.1.
+- Send scans one at a time as they happen, never batched: rows written in one transaction sit together in a backup.
+- A `409` to a resent `campaign_id` means the earlier send went through.
+- Call `/slots/reseal` when the push token or language changes.
+- Send the usage booleans at most once per day / month.
+- Use a fresh random 12-byte nonce for every seal and every message. Both phones on a card share `seal_key` and `msg_key`, so a reused nonce breaks AES-GCM. The vector nonces below are for tests only.
+
+### 4.5 Test vectors
+
+Checked by `tests/test_v2_contract.py`, which recomputes every value and fails if this section and the maths drift apart.
+
+- `TOKEN` = `000102030405060708090a0b0c0d0e0f`
+- `route_id` = `7a4626761e714da82b642e9e700c6c96149003b47a360cc7a36568c0e5cedfd0`
+- `seal_key` = `5bc9124fc1d449fa5d4925b0efc0e7d2d50e8b36b06d10abd950327a23124392`
+- `msg_key` = `45948aa1f2bf3af95770c57fd502e27f43e63756100406aac6862a780889f233`
+- `install_secret` = `202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f`
+- `slot_secret` = `811ebc9091ea9e63aeccbcbdbb6571ca4b0af91b5e3be408073e08b4fa8eaae7`
+- `slot_hash` = `22cddc42ca0f0cfa4959482778b43a7780f3c09a30eb5ed559d9a0980a01c2bc`
+- nonce = `b0b1b2b3b4b5b6b7b8b9babb`
+- sealed JSON (91 bytes), then 165 zero bytes:
+
+```
+{"p":"ios","t":"abababababababababababababababababababababababababababababababab","l":"de"}
+```
+
+- `sealed_push`:
+
+```
+sLGys7S1tre4ubq7/v9bvO6kelsER+cnlRIpCGbvjBNUt/fMYU6iTFzKYraGn8qu4n5ZXN2yqRxlltR5IyaG25z+FhLUXzJp6Wjomhw2mZZMLX3Hb73L6UBMAXcJUTRs3Z7hF+DfGkdeEEcgI+wx7YwGet/82D507A2fnlfungKrYJYtQ/usfrLMWXEpZ/PowVcFhA1zKQjUzJuq9FHtZfiBI/9Pwpq3Zmo9anqd6EoeRxGJJKbFslCoYGeY4b7Gm+hzRtZvbcUkAfTTnvReI7JlGOdvypMSs/SZLOE6w8tV0fZ6yNl6yd9fZ0gnYen2NmkvpLWsB4gsKufGX+o4AFLD9BTnVnbpJE/3whF9k93RJ3DCllZ/X2HIQmM=
+```

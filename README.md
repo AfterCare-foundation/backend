@@ -138,7 +138,7 @@ Procfile and `.python-version` are all it needs. Set `ENVIRONMENT=development`, 
 
 Push has two modes. With `PUSH_STUB_MODE=true` pushes are only logged and nobody's phone buzzes; messages still land in the mailbox, so an app can already fetch them. For real iOS push (TestFlight builds) set `PUSH_STUB_MODE=false`, `APNS_PRODUCTION=true`, `APNS_BUNDLE_ID`, `APNS_KEY_ID`, `APNS_TEAM_ID` and `APNS_KEY` (the `.p8` text; keep the file itself out of every repo). A failed push is logged as `APNs push failed: status=… reason=…`, with Apple's reason word and never the token.
 
-Order matters when a migration and the code depend on each other. Migration 004 creates the mailbox and drops the old retry queue, so run it right before deploying the code that uses it.
+Order matters when a migration and the code depend on each other. Migration 004 creates the mailbox and drops the old retry queue, so run it right before deploying the code that uses it. Migration 008 (v2.1 routing tables) is additive: it only creates new tables and may run before the code that uses them.
 
 Production must use **HTTPS**. The device credential is sent on each mutating request; it is a bearer secret.
 
@@ -196,7 +196,7 @@ app/main.py              FastAPI app, logging, no access log
 app/routes/              HTTP handlers
 app/services/            Device proof, rate limits, notify flow, push (stub/APNs/FCM)
 app/cron.py              Wake-up retries + daily cleanup
-migrations/                SQL, applied in order (001 schema, 002 drops campaign_contacts, 003 dead_since, 004 mailbox, 005 device lang, 006 burned codes, 007 daily stats)
+migrations/                SQL, applied in order (001 schema, 002 drops campaign_contacts, 003 dead_since, 004 mailbox, 005 device lang, 006 burned codes, 007 daily stats, 008 v2.1 routing tables)
 docs/CRYPTO.md           What the app must do so both sides agree (hashing, encryption)
 pyproject.toml, uv.lock  Dependencies (ranges) and the exact pinned versions
 ```
