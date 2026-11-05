@@ -213,7 +213,7 @@ app/main.py              FastAPI app, logging, no access log
 app/routes/              HTTP handlers
 app/services/            Device proof, rate limits, notify flow, push (stub/APNs/FCM)
 app/cron.py              Wake-up retries + daily cleanup (v2 wake retries: app/services/v2_retry.py, in memory only)
-migrations/                SQL, applied in order (001 schema, 002 drops campaign_contacts, 003 dead_since, 004 mailbox, 005 device lang, 006 burned codes, 007 daily stats, 008 v2.1 routing tables)
+migrations/                SQL, applied in order (001 schema, 002 drops campaign_contacts, 003 dead_since, 004 mailbox, 005 device lang, 006 burned codes, 007 daily stats, 008 v2.1 routing tables, 009 v2 cleanup indexes)
 docs/CRYPTO.md           What the app must do so both sides agree (hashing, encryption)
 pyproject.toml, uv.lock  Dependencies (ranges) and the exact pinned versions
 ```
