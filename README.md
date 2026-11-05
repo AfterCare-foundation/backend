@@ -120,7 +120,7 @@ See `.env.example`. Important flags:
 | `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_BUNDLE_ID`, `APNS_PRODUCTION` | Apple push settings. `APNS_PRODUCTION=true` for TestFlight and App Store builds; required, with the key ID and team ID, when `ENVIRONMENT=production`.                                                                               |
 | `APNS_KEY` / `APNS_KEY_FILE`                                       | The `.p8` key: its text in `APNS_KEY` (for hosts without secret files), or a file path. Never commit it.                                                                                                                             |
 | `MAILBOX_TTL_DAYS`                                                 | Days a notification waits for the app to fetch it (default 30).                                                                                                                                                                      |
-| `RUN_BACKGROUND_JOBS`                                              | Wake-up retries (every 15 minutes) and the daily cleanup in this process. Cleanup deletes expired subscriptions (`SUBSCRIPTION_TTL_DAYS`), erases long-dead push tokens and deletes unfetched mailbox messages (`MAILBOX_TTL_DAYS`). |
+| `RUN_BACKGROUND_JOBS`                                              | Wake-up retries (every 15 minutes) and the daily cleanup in this process. v2 wake-ups that fail are retried from memory for about a day (a restart drops the pending retries; the message stays in the mailbox). Cleanup deletes expired subscriptions (`SUBSCRIPTION_TTL_DAYS`), erases long-dead push tokens and deletes unfetched mailbox messages (`MAILBOX_TTL_DAYS`). |
 | `SUBSCRIPTION_TTL_DAYS`                                            | Days a card scan is kept (default 180).                                                                                                                                                                                              |
 | `MAX_SUBSCRIPTIONS_PER_DAY`                                        | New connections one device may add per UTC day (default 30).                                                                                                                                                                         |
 | `DEAD_TOKEN_GRACE_DAYS`                                            | Days a dead push token is kept before it is erased (default 30). The subscription stays until `SUBSCRIPTION_TTL_DAYS`.                                                                                                               |
@@ -212,7 +212,7 @@ Other answers: `403 unknown_card` when any card is not proven (wrong secret and 
 app/main.py              FastAPI app, logging, no access log
 app/routes/              HTTP handlers
 app/services/            Device proof, rate limits, notify flow, push (stub/APNs/FCM)
-app/cron.py              Wake-up retries + daily cleanup
+app/cron.py              Wake-up retries + daily cleanup (v2 wake retries: app/services/v2_retry.py, in memory only)
 migrations/                SQL, applied in order (001 schema, 002 drops campaign_contacts, 003 dead_since, 004 mailbox, 005 device lang, 006 burned codes, 007 daily stats, 008 v2.1 routing tables)
 docs/CRYPTO.md           What the app must do so both sides agree (hashing, encryption)
 pyproject.toml, uv.lock  Dependencies (ranges) and the exact pinned versions

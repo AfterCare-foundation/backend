@@ -14,8 +14,8 @@ import logging
 import asyncpg
 from fastapi import HTTPException
 
-from app.services import stats
-from app.services.push import PUSH_DEAD_TOKEN, PUSH_OK, send_push, wake_all
+from app.services import stats, v2_retry
+from app.services.push import PUSH_DEAD_TOKEN, PUSH_FAILED, PUSH_OK, send_push, wake_all
 from app.services.sealing import SealError, open_sealed, slot_hash
 
 logger = logging.getLogger(__name__)
@@ -186,6 +186,14 @@ async def run_notify(conn: asyncpg.Connection, body) -> dict:
         openable.append((route_id, n, sealed_push))
         wake_targets.append((token, platform, lang))
     results = await wake_all(wake_targets, send=send_push)
+    # A failed wake is retried from memory only (v2_retry): the token is never stored.
+    dropped = 0
+    for (route_id, n, sealed_push), (token, platform, lang), r in zip(
+        openable, wake_targets, results, strict=True
+    ):
+        if r == PUSH_FAILED and not v2_retry.queue.add(route_id, n, sealed_push, token, platform, lang):
+            # An inactive queue (no background jobs here) is not a drop worth counting.
+            dropped += v2_retry.queue.active
     del wake_targets, targets
 
     ok = sum(1 for r in results if r == PUSH_OK)
@@ -193,6 +201,7 @@ async def run_notify(conn: asyncpg.Connection, body) -> dict:
     failed += len(results) - ok - len(dead)
 
     await stats.bump(conn, stats.PUSHES_OK, ok)
+    await stats.bump(conn, stats.WAKE_RETRIES_DROPPED, dropped)
     await stats.bump(conn, stats.PUSHES_DEAD, len(dead))
     await stats.bump(conn, stats.PUSHES_FAILED, failed)
     for route_id, n, sealed_push in dead:
