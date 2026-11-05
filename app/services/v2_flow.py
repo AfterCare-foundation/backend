@@ -9,13 +9,41 @@
 # Lock order: any path that locks several slot rows takes them in sorted
 # route_id order (prove_cards does), so two v2 requests cannot deadlock.
 
+import logging
+
 import asyncpg
 from fastapi import HTTPException
 
 from app.services import stats
-from app.services.sealing import slot_hash
+from app.services.push import PUSH_DEAD_TOKEN, PUSH_OK, send_push, wake_all
+from app.services.sealing import SealError, open_sealed, slot_hash
+
+logger = logging.getLogger(__name__)
 
 MAX_SLOTS_PER_CARD = 2
+
+# Send limits per sender slot. These numbers are a founders' decision, not a
+# technical one: change them only after the founders have agreed.
+SEND_LIMIT_PER_DAY = 2
+SEND_LIMIT_PER_WINDOW = 4
+SEND_WINDOW_DAYS = 30
+
+# Reads the counters, resets the day or the window when it has rolled over, and
+# refuses (no row) when a limit would be passed - all in one statement, so
+# parallel requests on one slot cannot both slip under a limit.
+_BUMP_SEND_COUNTERS = """
+UPDATE slots SET
+  sends_day = CURRENT_DATE,
+  sends_day_count = CASE WHEN sends_day = CURRENT_DATE THEN sends_day_count + 1 ELSE 1 END,
+  sends_window_start = CASE WHEN sends_window_start IS NULL OR sends_window_start <= CURRENT_DATE - $5::int
+                            THEN CURRENT_DATE ELSE sends_window_start END,
+  sends_window_count = CASE WHEN sends_window_start IS NULL OR sends_window_start <= CURRENT_DATE - $5::int
+                            THEN 1 ELSE sends_window_count + 1 END
+WHERE route_id = $1 AND n = $2
+  AND (sends_day IS DISTINCT FROM CURRENT_DATE OR sends_day_count < $3::int)
+  AND (sends_window_start IS NULL OR sends_window_start <= CURRENT_DATE - $5::int OR sends_window_count < $4::int)
+RETURNING n
+"""
 
 
 def unknown_card() -> HTTPException:
@@ -102,3 +130,81 @@ async def reseal_cards(conn: asyncpg.Connection, cards) -> None:
                 "UPDATE slots SET sealed_push = $3, dead_since = NULL WHERE route_id = $1 AND n = $2",
                 card.route_id, n, card.sealed_push,
             )
+
+
+async def run_notify(conn: asyncpg.Connection, body) -> dict:
+    sent = 0
+    waiting = 0
+    targets = []  # (route_id, partner n, sealed_push, seal_key) for partners not marked dead
+
+    async with conn.transaction():
+        claimed = await conn.fetchval(
+            "INSERT INTO used_campaigns (campaign_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING campaign_id",
+            body.campaign_id,
+        )
+        if claimed is None:
+            raise HTTPException(status_code=409, detail="campaign_already_used")
+
+        # Same order as prove_cards(lock=True): slot locks are taken by sorted route_id.
+        for delivery in sorted(body.deliveries, key=lambda d: d.route_id):
+            (n,) = await prove_cards(conn, [delivery], lock=True)
+            allowed = await conn.fetchval(
+                _BUMP_SEND_COUNTERS,
+                delivery.route_id, n, SEND_LIMIT_PER_DAY, SEND_LIMIT_PER_WINDOW, SEND_WINDOW_DAYS,
+            )
+            if allowed is None:
+                raise HTTPException(status_code=429, detail="send_limit")
+            # KEY SHARE only blocks a delete: if the partner's forget is pending we wait
+            # for it, and then see no partner instead of failing the insert below.
+            partner = await conn.fetchrow(
+                "SELECT n, sealed_push, dead_since FROM slots WHERE route_id = $1 AND n <> $2 FOR KEY SHARE",
+                delivery.route_id, n,
+            )
+            if partner is None:
+                waiting += 1
+                continue
+            await conn.execute(
+                "INSERT INTO slot_mailbox (route_id, n, payload) VALUES ($1, $2, $3)",
+                delivery.route_id, partner["n"], delivery.payload,
+            )
+            sent += 1
+            if partner["dead_since"] is None:
+                targets.append((delivery.route_id, partner["n"], partner["sealed_push"], delivery.seal_key))
+
+    # Committed: every message is safe in its mailbox. Now wake the partners.
+    # Keys and tokens live only in these local variables.
+    openable = []  # (route_id, n, sealed_push)
+    wake_targets = []
+    failed = 0
+    for route_id, n, sealed_push, seal_key in targets:
+        try:
+            platform, token, lang = open_sealed(seal_key, sealed_push)
+        except SealError as exc:
+            logger.warning("Seal failed: %s", type(exc).__name__)
+            failed += 1
+            continue
+        openable.append((route_id, n, sealed_push))
+        wake_targets.append((token, platform, lang))
+    results = await wake_all(wake_targets, send=send_push)
+    del wake_targets, targets
+
+    ok = sum(1 for r in results if r == PUSH_OK)
+    dead = [slot for slot, r in zip(openable, results, strict=True) if r == PUSH_DEAD_TOKEN]
+    failed += len(results) - ok - len(dead)
+
+    await stats.bump(conn, stats.PUSHES_OK, ok)
+    await stats.bump(conn, stats.PUSHES_DEAD, len(dead))
+    await stats.bump(conn, stats.PUSHES_FAILED, failed)
+    for route_id, n, sealed_push in dead:
+        # The sealed_push match keeps a concurrent reseal's fresh address from being marked dead.
+        await conn.execute(
+            "UPDATE slots SET dead_since = CURRENT_DATE "
+            "WHERE route_id = $1 AND n = $2 AND sealed_push = $3 AND dead_since IS NULL",
+            route_id, n, sealed_push,
+        )
+    await stats.bump(conn, stats.MESSAGES_SENT, sent)
+    await stats.bump(conn, stats.DELIVERIES_NO_RECIPIENT, waiting)
+    if sent > 0:
+        await stats.bump(conn, stats.NOTIFY_TAPS)
+
+    return {"status": "ok", "sent": sent, "waiting": waiting}

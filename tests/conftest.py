@@ -143,6 +143,7 @@ def sent(monkeypatch):
 
     monkeypatch.setattr("app.services.notify_flow.send_push", fake)
     monkeypatch.setattr("app.cron.send_push", fake)
+    monkeypatch.setattr("app.services.v2_flow.send_push", fake)
     return calls
 
 

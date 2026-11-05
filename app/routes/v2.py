@@ -7,7 +7,7 @@ import asyncpg
 from fastapi import APIRouter, Depends
 
 from app.database import get_db
-from app.models import V2JoinRequest, V2ResealRequest
+from app.models import V2JoinRequest, V2NotifyRequest, V2ResealRequest
 from app.services import v2_flow
 
 router = APIRouter()
@@ -23,3 +23,8 @@ async def join_slot(body: V2JoinRequest, conn: asyncpg.Connection = Depends(get_
 async def reseal(body: V2ResealRequest, conn: asyncpg.Connection = Depends(get_db)):
     await v2_flow.reseal_cards(conn, body.cards)
     return {"status": "ok"}
+
+
+@router.post("/notify")
+async def notify(body: V2NotifyRequest, conn: asyncpg.Connection = Depends(get_db)):
+    return await v2_flow.run_notify(conn, body)
