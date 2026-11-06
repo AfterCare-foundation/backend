@@ -68,7 +68,7 @@ Checked by `tests/test_payload_size.py`, which also fails if this section and th
 - nonce = `a0a1a2a3a4a5a6a7a8a9aaab`
 - message id bytes = `404142434445464748494a4b4c4d4e4f`
 - date = `2026-11-04`, `sti` = `["gonorrhoea","hiv"]`
-- JSON (80 bytes), then 176 zero bytes:
+- JSON (81 bytes), then 175 zero bytes:
 
 ```
 {"v":2,"id":"QEFCQ0RFRkdISUpLTE1OTw","d":"2026-11-04","sti":["gonorrhoea","hiv"]}
@@ -173,6 +173,7 @@ Answers (`detail` is fixed text and never quotes input):
 
 - Derive `slot_secret` as in §4.1.
 - Send scans one at a time as they happen, never batched: rows written in one transaction sit together in a backup.
+- For the same reason, send `/v2/slots/reseal` and `/v2/forget` with **one card per request**, even though the server accepts up to 100. A list of a phone's cards in one request is written in one transaction.
 - A `409` to a resent `campaign_id` means the earlier send went through.
 - On `503 busy`, nothing was stored: retry later with the same body and the same `campaign_id`.
 - Call `/v2/slots/reseal` when the push token or language changes.
