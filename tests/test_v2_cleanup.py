@@ -39,7 +39,7 @@ def test_migration_creates_the_indexes_and_runs_twice(client):
 
 
 from app import cron  # noqa: E402
-from tests.conftest import sql, v2_card  # noqa: E402
+from tests.conftest import JOIN_KEYS, sql, v2_card  # noqa: E402
 from tests.test_v2_inbox import forget  # noqa: E402
 from tests.test_v2_notify import count, delivery, notify, pair, stat  # noqa: E402
 
@@ -59,6 +59,18 @@ def test_slot_expires_after_180_days_not_before(client, sent):
     cleanup(client)
     assert sql("SELECT n FROM slots") == "1"
     assert stat("slots_expired") == "1"
+
+
+def test_an_expired_slot_takes_its_key_box_with_it(client, sent):
+    a, b = v2_card("pink", "a"), v2_card("pink", "b")
+    for c in (a, b):
+        assert client.post("/v2/slots", json={k: c[k] for k in JOIN_KEYS}).status_code == 200
+    age("slots", "created_date", 181, "n = 1")
+    cleanup(client)
+    assert sql("SELECT n FROM slots") == "2"
+    assert sql("SELECT COUNT(*) FROM slots WHERE key_box IS NOT NULL") == "1"
+    assert sql("SELECT key_box FROM slots") == b["key_box"]
+    assert a["key_box"] not in sql("SELECT t::text FROM slots t")
 
 
 def test_mailbox_row_expires_after_30_days_not_before(client, sent):

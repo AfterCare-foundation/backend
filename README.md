@@ -161,7 +161,7 @@ Procfile and `.python-version` are all it needs. Set `ENVIRONMENT=development`, 
 
 Push has two modes. With `PUSH_STUB_MODE=true` pushes are only logged and nobody's phone buzzes; messages still land in the mailbox, so an app can already fetch them. For real iOS push (TestFlight builds) set `PUSH_STUB_MODE=false`, `APNS_PRODUCTION=true`, `APNS_BUNDLE_ID`, `APNS_KEY_ID`, `APNS_TEAM_ID` and `APNS_KEY` (the `.p8` text; keep the file itself out of every repo). A failed push is logged as `APNs push failed: status=… reason=…`, with Apple's reason word and never the token.
 
-Order matters when a migration and the code depend on each other. Migration 004 creates the mailbox and drops the old retry queue, so run it right before deploying the code that uses it. Migration 008 (v2.1 routing tables) is additive: it only creates new tables and may run before the code that uses them. Migration 010 (`published_stats` view) only creates a view the code doesn't use, so it can be applied to Scalingo at any time, before or after the code.
+Order matters when a migration and the code depend on each other. Migration 004 creates the mailbox and drops the old retry queue, so run it right before deploying the code that uses it. Migration 008 (v2.1 routing tables) is additive: it only creates new tables and may run before the code that uses them. Migration 010 (`published_stats` view) only creates a view the code doesn't use, so it can be applied to Scalingo at any time, before or after the code. Migration 011 (`slots.key_box`) is additive but must run **before** the code: without the column, v2 join and inbox answer 500.
 
 Production must use **HTTPS**. The device credential is sent on each mutating request; it is a bearer secret.
 
@@ -214,15 +214,16 @@ Errors: a request that fails validation gets `422` with `{"detail": [{"loc": [..
 
 ## HTTP API v2 (not used by the app yet)
 
-All routes are under `/v2`; v1 keeps working. `route_id`, `slot_secret` and `seal_key` are 64 lowercase hex characters; `sealed_push` and `payload` are exactly 380 Base64 characters. Bodies refuse unknown fields, and `route_id` is unique within every card list. Keys, sealing and test vectors: [docs/CRYPTO.md](docs/CRYPTO.md) section 4.
+All routes are under `/v2`; v1 keeps working. `route_id`, `slot_secret` and `seal_key` are 64 lowercase hex characters; `sealed_push`, `key_box` and `payload` are exactly 380 Base64 characters. Bodies refuse unknown fields, and `route_id` is unique within every card list. Keys, sealing and test vectors: [docs/CRYPTO.md](docs/CRYPTO.md) section 4.
 
 | Route | Body | Answer |
 |---|---|---|
-| `POST /v2/slots` | `{route_id, slot_secret, sealed_push, new_install?}` | `200 {"status": "ok"}` for a join or a re-scan; `409 code_in_use` for a full or burned card |
-| `POST /v2/slots/reseal` | `{cards: [{route_id, slot_secret, sealed_push}]}` (1-100) | `200 {"status": "ok"}` |
+| `POST /v2/slots` | `{route_id, slot_secret, sealed_push, key_box, new_install?}` | `200 {"status": "ok"}` for a join or a re-scan (a re-scan replaces the stored key box); `409 code_in_use` for a full or burned card |
+| `POST /v2/slots/reseal` | `{cards: [{route_id, slot_secret, sealed_push, key_box?}]}` (1-100) | `200 {"status": "ok"}`; a `key_box` replaces the stored one (re-share), absent or `null` leaves it |
 | `POST /v2/notify` | `{campaign_id, deliveries: [{route_id, slot_secret, seal_key, payload}]}` (1-100) | `200 {"status", "sent", "waiting"}`; `409 campaign_already_used`; `429 send_limit` (2 per day, 4 per 30 days per slot) |
-| `POST /v2/inbox` | `{cards: [{route_id, slot_secret}], first_open_today?, first_open_this_month?}` | `200 {"notifications": [{"id", "enc"}], "cards": [{"route_id", "connected"}]}` |
+| `POST /v2/inbox` | `{cards: [{route_id, slot_secret}], first_open_today?, first_open_this_month?}` | `200 {"notifications": [{"id", "enc"}], "cards": [{"route_id", "connected", "partner_key_box"}]}` (`partner_key_box` is the partner's key box, or `null`) |
 | `POST /v2/inbox/confirm` | `{cards, ids}` (ids 1-200) | `200 {"status": "ok", "deleted": n}` |
+| `POST /v2/keys/confirm` | `{cards}` (1-100) | `200 {"status": "ok"}`: deletes the partner's key box on each card; idempotent, no count; `403 unknown_card` changes nothing |
 | `POST /v2/forget` | `{cards}` | `200 {"status": "ok"}` |
 
 Other answers: `403 unknown_card` when any card is not proven (wrong secret and unknown route look the same; nothing changes), `422` for invalid input (values are never echoed), `413 body_too_large`, `503 busy` (the global hourly limit on new cards or notifies is reached; retry later with the same body; a re-scan of an existing card is never refused). A request that fails changes nothing.
@@ -236,7 +237,7 @@ app/main.py              FastAPI app, logging, no access log
 app/routes/              HTTP handlers
 app/services/            Device proof, rate limits, notify flow, push (stub/APNs/FCM)
 app/cron.py              Wake-up retries + daily cleanup (v2 wake retries: app/services/v2_retry.py, in memory only)
-migrations/                SQL, applied in order (001 schema, 002 drops campaign_contacts, 003 dead_since, 004 mailbox, 005 device lang, 006 burned codes, 007 daily stats, 008 v2.1 routing tables, 009 v2 cleanup indexes, 010 published monthly stats view)
+migrations/                SQL, applied in order (001 schema, 002 drops campaign_contacts, 003 dead_since, 004 mailbox, 005 device lang, 006 burned codes, 007 daily stats, 008 v2.1 routing tables, 009 v2 cleanup indexes, 010 published monthly stats view, 011 v2 key box)
 docs/CRYPTO.md           What the app must do so both sides agree (hashing, encryption)
 pyproject.toml, uv.lock  Dependencies (ranges) and the exact pinned versions
 ```

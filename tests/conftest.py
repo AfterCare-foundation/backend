@@ -125,6 +125,23 @@ def sql(statement: str) -> str:
     return asyncio.run(_sql(statement)).strip()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def migration_011():
+    """Migration 011 (key box) on the guarded test database before any test joins a slot."""
+    from pathlib import Path
+
+    script = (Path(__file__).resolve().parent.parent / "migrations" / "011_v2_key_box.sql").read_text(encoding="utf-8")
+
+    async def apply():
+        conn = await asyncpg.connect(TEST_DATABASE_URL)
+        try:
+            await conn.execute(script)
+        finally:
+            await conn.close()
+
+    asyncio.run(apply())
+
+
 @pytest.fixture(autouse=True)
 def no_real_smtp(monkeypatch):
     """No test may open an SMTP connection. Tests that need mail install their own fake."""
@@ -218,6 +235,7 @@ def waiting(client, *, device: str) -> list[str]:
 def v2_card(card: str, phone: str, platform: str = "ios", lang: str = "en", seal_key: str | None = None) -> dict:
     """One phone's view of a v2 card: route id, slot secret, seal key and a real sealed push."""
     seal_key = seal_key or sha256_hex(f"seal:{card}")
+    box_key = sha256_hex(f"box:{card}")
     plaintext = json.dumps(
         {"p": platform, "t": push_token_for(phone), "l": lang}, separators=(",", ":")
     ).encode().ljust(256, b"\x00")
@@ -228,7 +246,19 @@ def v2_card(card: str, phone: str, platform: str = "ios", lang: str = "en", seal
         "slot_secret": sha256_hex(f"slot:{card}:{phone}"),
         "seal_key": seal_key,
         "sealed_push": sealed,
+        "box_key": box_key,
+        "key_box": make_key_box(seal_key, box_key),
     }
+
+
+JOIN_KEYS = ("route_id", "slot_secret", "sealed_push", "key_box")
+
+
+def make_key_box(own_seal_key: str, box_key: str) -> str:
+    """A real key box: {"k": own_seal_key} padded to 256 bytes, AES-256-GCM under box_key."""
+    plaintext = json.dumps({"k": own_seal_key}, separators=(",", ":")).encode().ljust(256, b"\x00")
+    nonce = os.urandom(12)
+    return base64.b64encode(nonce + AESGCM(bytes.fromhex(box_key)).encrypt(nonce, plaintext, None)).decode()
 
 
 def post_concurrently(client, path: str, bodies: list[dict]) -> list:

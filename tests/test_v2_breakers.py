@@ -7,7 +7,7 @@ import pytest
 
 from app.config import settings
 from app.services import breakers
-from tests.conftest import post_concurrently, sql, v2_card
+from tests.conftest import JOIN_KEYS, post_concurrently, sql, v2_card
 from tests.test_v2_notify import count, delivery, join, notify, pair, stat
 
 
@@ -20,7 +20,7 @@ def now(monkeypatch):
 
 
 def join_resp(client, c):
-    return client.post("/v2/slots", json={k: c[k] for k in ("route_id", "slot_secret", "sealed_push")})
+    return client.post("/v2/slots", json={k: c[k] for k in JOIN_KEYS})
 
 
 def test_new_slot_over_limit_gets_busy_and_stores_nothing(client, now, monkeypatch):

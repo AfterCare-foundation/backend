@@ -166,14 +166,15 @@ Lifecycle: stored when the phone joins, handed to the partner by `/v2/inbox`, de
 
 ### 4.3 Endpoints
 
-- `POST /v2/slots {route_id, slot_secret, sealed_push}` → `200` joined or re-scanned (same secret: sealed push replaced, expiry not extended); `409 code_in_use` for a full or burned card (identical answer). Optional `new_install: true` bumps a daily counter.
-- `POST /v2/slots/reseal {cards:[{route_id, slot_secret, sealed_push}]}` (≤ 100): new push token or language. Clears the slot's dead mark.
+- `POST /v2/slots {route_id, slot_secret, sealed_push, key_box}` → `200` joined or re-scanned (same secret: sealed push and key box replaced, expiry not extended); `409 code_in_use` for a full or burned card (identical answer). Optional `new_install: true` bumps a daily counter.
+- `POST /v2/slots/reseal {cards:[{route_id, slot_secret, sealed_push, key_box?}]}` (≤ 100): new push token or language. Clears the slot's dead mark. A `key_box`, when present, replaces the stored one (share again); absent or `null` leaves it alone.
 - `POST /v2/notify {campaign_id, deliveries:[{route_id, slot_secret, seal_key, payload}]}` (`seal_key` carries the **partner's** own seal key, taken from the key box): unique `route_id`s, ≤ 100 deliveries, exact lengths. One transaction claims the campaign id, checks each sender slot by (`route_id`, `slot_hash`), bumps its send counters (`429` when over the per-card limit: **2 per day and 4 per 30 days per slot**), and stores a mailbox row for the other slot if there is one. After commit, it opens each recipient's seal and wakes it. Response `{status, sent, waiting}`. `409 campaign_already_used` on a reused campaign id: the app treats it as "already sent".
-- `POST /v2/inbox {cards:[{route_id, slot_secret}], first_open_today?, first_open_this_month?}` → `{notifications:[{id, enc}], cards:[{route_id, connected}]}`. The two optional booleans bump daily counters only.
+- `POST /v2/inbox {cards:[{route_id, slot_secret}], first_open_today?, first_open_this_month?}` → `{notifications:[{id, enc}], cards:[{route_id, connected, partner_key_box}]}`. `partner_key_box` is the **other** slot's key box, or `null` when there is no partner or nothing is waiting; a phone never gets its own box back. The two optional booleans bump daily counters only.
 - `POST /v2/inbox/confirm {cards:[…], ids:[…]}`: deletes only ids that belong to the proven slots.
+- `POST /v2/keys/confirm {cards:[{route_id, slot_secret}]}` → `200 {"status":"ok"}`: after proving every card, deletes the **other** slot's key box. Idempotent: when nothing waits it is still `200`. There is deliberately no count, because a count would tell whether a partner exists (`/v2/inbox` already tells the card holder).
 - `POST /v2/forget {cards:[…]}`: burns each route and deletes each slot (its mailbox cascades).
 
-All v2 paths live under `/v2` (v1 owns `/notify` and `/inbox` until it is removed). Bodies refuse unknown fields. `route_id`, `slot_secret` and `seal_key` are exactly 64 lowercase hex; `sealed_push` and `payload` are exactly 380 Base64 characters; `route_id` is unique within every card list; card lists hold 1–100 entries and `ids` 1–200.
+All v2 paths live under `/v2` (v1 owns `/notify` and `/inbox` until it is removed). Bodies refuse unknown fields. `route_id`, `slot_secret` and `seal_key` are exactly 64 lowercase hex; `sealed_push`, `key_box` and `payload` are exactly 380 Base64 characters; `route_id` is unique within every card list; card lists hold 1–100 entries and `ids` 1–200.
 
 Answers (`detail` is fixed text and never quotes input):
 
