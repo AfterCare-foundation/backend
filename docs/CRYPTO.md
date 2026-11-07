@@ -192,7 +192,7 @@ Answers (`detail` is fixed text and never quotes input):
 
 - Derive `slot_secret` as in §4.1.
 - Send scans one at a time as they happen, never batched: rows written in one transaction sit together in a backup.
-- For the same reason, send `/v2/slots/reseal` and `/v2/forget` with **one card per request**, even though the server accepts up to 100. A list of a phone's cards in one request is written in one transaction.
+- For the same reason, send `/v2/slots/reseal`, `/v2/forget` and `/v2/keys/confirm` with **one card per request**, even though the server accepts up to 100. A list of a phone's cards in one request is written in one transaction.
 - A `409` to a resent `campaign_id` means the earlier send went through.
 - On `503 busy`, nothing was stored: retry later with the same body and the same `campaign_id`.
 - Call `/v2/slots/reseal` when the push token or language changes.
