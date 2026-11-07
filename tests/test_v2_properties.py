@@ -279,6 +279,33 @@ def opens_any_stored_push(token: bytes) -> bool:
     return False
 
 
+def opens_any_stored_box(token: bytes) -> bool:
+    """True if the card's box key opens any stored key_box (NULL boxes come back as empty lines)."""
+    box_key = AESGCM(hkdf(token, "aftercare/v2/keybox"))
+    for stored in sql("SELECT key_box FROM slots WHERE key_box IS NOT NULL").split("\n"):
+        if not stored:
+            continue
+        raw = base64.b64decode(stored, validate=True)
+        try:
+            box_key.decrypt(raw[:12], raw[12:], None)
+        except InvalidTag:
+            continue
+        return True
+    return False
+
+
+def test_after_forget_the_card_opens_nothing_stored(client):
+    # Invariants 1 and 5: a database copy plus the card token opens no box and no push after a forget.
+    a, b = pair(client, "card-forget")
+    c = a["card"]
+    assert opens_any_stored_box(c["token"])  # the check can fail: before the forget the box opens
+    assert client.post("/v2/forget", json={"cards": [proof(a)]}).status_code == 200
+    assert not opens_any_stored_box(c["token"])
+    assert not opens_any_stored_push(c["token"])
+    text = dump()
+    assert a["own_seal_key"] not in text and b["own_seal_key"] not in text
+
+
 def test_before_pickup_the_card_opens_the_box_and_after_pickup_nothing(client):
     # Invariants 1 and 7. The window before pickup is documented in CRYPTO.md section 4 ("Remaining window").
     a, b = pair(client, "card-window")

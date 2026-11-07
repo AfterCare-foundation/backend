@@ -14,6 +14,7 @@ import pytest
 
 from app.main import app
 from tests.conftest import JOIN_KEYS, sha256_hex, sql, v2_card
+from tests.test_v2_inbox import all_tables_except
 from tests.test_v2_notify import PAYLOAD, count, notify, stat
 from tests.test_v2_properties import all_rows, dump, open_box
 
@@ -336,12 +337,118 @@ def test_confirm_reseal_and_notify_in_opposite_card_order_do_not_deadlock(client
 # --- forget and logs --------------------------------------------------------
 
 
-def test_forgetting_a_slot_takes_its_box_with_it(client):
+def forget(client, *cs):
+    return client.post("/v2/forget", json={"cards": [proof(c) for c in cs]})
+
+
+def slot_count(c):
+    return sql(f"SELECT COUNT(*) FROM slots WHERE route_id = '{c['route_id']}'")
+
+
+def sealed_of(c):
+    h = hashlib.sha256(bytes.fromhex(c["slot_secret"])).hexdigest()
+    return sql(f"SELECT sealed_push FROM slots WHERE slot_hash = '{h}'")
+
+
+def test_forgetting_a_slot_takes_both_boxes_with_it(client):
     a, b = pair(client)
-    assert a["key_box"] in dump()
-    assert client.post("/v2/forget", json={"cards": [proof(a)]}).status_code == 200
-    assert a["key_box"] not in dump()
+    assert a["key_box"] in dump() and stored_box(b) == b["key_box"]
+    sealed_b = sealed_of(b)
+    r = forget(client, a)
+    assert (r.status_code, r.json()) == (200, {"status": "ok"})
+    assert a["key_box"] not in dump() and b["key_box"] not in dump()
+    assert stored_box(b) == ""
+    assert slot_count(a) == "1" and sealed_of(b) == sealed_b  # B's slot and sealed push remain
+    assert sql(f"SELECT COUNT(*) FROM burned_routes WHERE route_id = '{a['route_id']}'") == "1"
+    assert sql(f"SELECT COUNT(*) FROM slots WHERE slot_hash = '{hashlib.sha256(bytes.fromhex(a['slot_secret'])).hexdigest()}'") == "0"
+    assert inbox(client, b).json()["cards"] == [
+        {"route_id": b["route_id"], "connected": False, "partner_key_box": None}
+    ]
+
+
+def test_forgetting_after_both_confirmed_is_still_ok(client):
+    a, b = pair(client)
+    assert confirm(client, a).status_code == 200 and confirm(client, b).status_code == 200
+    r = forget(client, a)
+    assert (r.status_code, r.json()) == (200, {"status": "ok"})
+    assert stored_box(b) == ""
+
+
+def test_one_bad_card_in_a_forget_list_changes_nothing(client):
+    a, b = pair(client, "pink")
+    c, d = pair(client, "blue")
+    before = all_tables_except()
+    bad = {**proof(c), "slot_secret": sha256_hex("wrong")}
+    r = client.post("/v2/forget", json={"cards": [proof(a), bad]})
+    assert (r.status_code, r.json()) == (403, {"detail": "unknown_card"})
+    assert all_tables_except() == before
+    assert stored_box(b) == b["key_box"] and stored_box(d) == d["key_box"]
+
+
+def test_a_burned_card_keeps_no_box_after_a_reseal_or_rescan(client):
+    a, b = pair(client)
+    assert forget(client, a).status_code == 200
+    assert reseal(client, b, key_box=b["key_box"]).status_code == 200
+    assert stored_box(b) == ""
+    assert join(client, b).status_code == 200
+    assert stored_box(b) == ""
+    assert b["key_box"] not in dump()
+
+
+def _no_500(responses):
+    assert [r.status_code for r in responses] == [200] * len(responses)
+
+
+def test_forget_and_notify_do_not_deadlock(client, sent):
+    a, b = pair(client)
     assert stored_box(b) == b["key_box"]
+    notifies = [("/v2/notify", {"campaign_id": str(uuid4()), "deliveries": [_delivery(b, a["seal_key"])]})
+                for _ in range(2)]
+    _no_500(gather(client, [("/v2/forget", {"cards": [proof(a)]}), *notifies]))
+    assert stored_box(b) == "" and slot_count(b) == "1"
+
+
+def test_forget_and_confirm_do_not_deadlock(client):
+    a, b = pair(client)
+    assert stored_box(b) == b["key_box"]
+    calls = [("/v2/forget", {"cards": [proof(a)]})] + [("/v2/keys/confirm", {"cards": [proof(b)]})] * 3
+    _no_500(gather(client, calls))
+    assert stored_box(b) == ""
+
+
+def test_both_phones_forgetting_at_once_do_not_deadlock(client):
+    a, b = pair(client)
+    assert stored_box(a) == a["key_box"] and stored_box(b) == b["key_box"]
+    _no_500(gather(client, [("/v2/forget", {"cards": [proof(a)]}), ("/v2/forget", {"cards": [proof(b)]})]))
+    assert slot_count(a) == "0"
+    assert sql(f"SELECT COUNT(*) FROM burned_routes WHERE route_id = '{a['route_id']}'") == "1"
+
+
+def test_forget_and_reseal_with_a_box_leave_no_box(client):
+    a, b = pair(client)
+    assert confirm(client, a).status_code == 200 and stored_box(b) == ""
+    calls = [("/v2/forget", {"cards": [proof(a)]})]
+    calls += [("/v2/slots/reseal", {"cards": [{**{k: b[k] for k in ("route_id", "slot_secret", "sealed_push")},
+                                                 "key_box": b["key_box"]}]})] * 3
+    _no_500(gather(client, calls))
+    assert stored_box(b) == "" and slot_count(b) == "1"
+
+
+def test_forget_notify_confirm_and_reseal_over_two_cards_in_opposite_order_do_not_deadlock(client, sent):
+    pa, pb = pair(client, "pink")
+    ba, bb = pair(client, "blue")
+    plain = ("route_id", "slot_secret", "sealed_push")
+    assert all(stored_box(c) == c["key_box"] for c in (pa, pb, ba, bb))
+    deliveries = [_delivery(pb, pa["seal_key"]), _delivery(bb, ba["seal_key"])]
+    calls = [
+        ("/v2/forget", {"cards": [proof(ba), proof(pa)]}),
+        ("/v2/notify", {"campaign_id": str(uuid4()), "deliveries": deliveries}),
+        ("/v2/keys/confirm", {"cards": [proof(bb), proof(pb)]}),
+        ("/v2/slots/reseal", {"cards": [{k: c[k] for k in plain} | {"key_box": c["key_box"]} for c in (pb, bb)]}),
+        ("/v2/keys/confirm", {"cards": [proof(pb), proof(bb)]}),
+    ]
+    _no_500(gather(client, calls))
+    assert stored_box(pb) == "" and stored_box(bb) == ""
 
 
 def test_logs_hold_no_box_key_or_secret(client, caplog):

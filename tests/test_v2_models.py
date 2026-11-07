@@ -109,7 +109,10 @@ def test_reseal_key_box_null_counts_as_absent():
 def test_key_box_refuses_bad_values_with_fixed_text(bad):
     base = {**card(), "sealed_push": SEALED_PUSH}
     text = refused(V2ResealRequest, {"cards": [{**base, "key_box": bad}]}, [SEALED_PUSH[:40]])
-    assert "key_box must be 380 Base64 characters" in text or "string" in text
+    if isinstance(bad, str):
+        assert "key_box must be 380 Base64 characters" in text
+    else:
+        assert "valid string" in text and "key_box must be 380" not in text
     refused(V2JoinRequest, {**base, "key_box": bad}, [SEALED_PUSH[:40]])
 
 

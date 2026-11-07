@@ -7,9 +7,26 @@
 # secret and an unknown route take the same query and the same branch.
 #
 # Lock order: any path that locks several slot rows takes them in sorted
-# route_id order (prove_cards does), so two v2 requests cannot deadlock.
-# confirm_keys locks only the partners' rows, also sorted; reseal and forget lock
-# only the caller's own rows, and notify's FOR KEY SHARE does not conflict with it.
+# route_id order (prove_cards does).
+# Kinds: prove_cards(lock=True) and every UPDATE take FOR NO KEY UPDATE (NKU);
+# notify's partner read takes FOR KEY SHARE (KS); DELETE takes FOR UPDATE (FU).
+# NKU and KS do not conflict. FU conflicts with both.
+# Forget: advisory locks (sorted) -> own rows NKU (sorted) -> per route, sorted:
+# partner row NKU (clear its key_box), then own row FU (delete).
+# Why no cycle:
+# - Partner's notify holds the partner row and wants KS on ours. Our only lock that
+#   conflicts with KS is the FU, taken only after we hold that route's partner row,
+#   so the notify never holds something we wait for while waiting for us. Across
+#   routes both sides go in sorted order.
+# - Partner's confirm locks only our rows (sorted) and holds nothing else.
+# - Our own confirm or reseal locks one side's rows (sorted), none of our other rows.
+# - Another forget: the advisory locks serialize forgets sharing a route; forgets on
+#   disjoint routes share no rows.
+# Clear before delete: deleting first would hold FU on our row while waiting for the
+# partner row a notify holds, and that notify waits for KS on ours.
+# Known exceptions (Postgres aborts one side after deadlock_timeout): one request set
+# holding both slots of one card (a self-race), and the TTL cron's unordered
+# multi-row DELETE.
 
 import logging
 
@@ -94,7 +111,9 @@ async def join_slot(conn: asyncpg.Connection, body) -> None:
             # created_date is left alone: a re-scan does not extend expiry.
             rescanned = await conn.fetchval(
                 """
-                UPDATE slots SET sealed_push = $3, key_box = $4, dead_since = NULL
+                UPDATE slots SET sealed_push = $3, dead_since = NULL,
+                    key_box = CASE WHEN EXISTS (SELECT 1 FROM burned_routes WHERE route_id = $1)
+                                   THEN NULL ELSE $4 END
                 WHERE route_id = $1 AND slot_hash = $2
                 RETURNING n
                 """,
@@ -148,8 +167,12 @@ async def reseal_cards(conn: asyncpg.Connection, cards) -> None:
     async with conn.transaction():
         ns = await prove_cards(conn, cards, lock=True)
         for card, n in zip(cards, ns):
+            # A burned card's box could never be collected, so none is kept: a forget
+            # either ran before this UPDATE (burn visible) or clears the box after we commit.
             await conn.execute(
-                "UPDATE slots SET sealed_push = $3, key_box = COALESCE($4, key_box), dead_since = NULL "
+                "UPDATE slots SET sealed_push = $3, dead_since = NULL, "
+                "key_box = CASE WHEN EXISTS (SELECT 1 FROM burned_routes WHERE route_id = $1) "
+                "THEN NULL ELSE COALESCE($4, key_box) END "
                 "WHERE route_id = $1 AND n = $2",
                 card.route_id, n, card.sealed_push, card.key_box,
             )
@@ -321,9 +344,16 @@ async def forget_cards(conn: asyncpg.Connection, cards) -> None:
         for route_id in sorted(c.route_id for c in cards):
             await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", route_id)
         ns = await prove_cards(conn, cards, lock=True)
-        for card, n in zip(cards, ns):
+        for i in sorted(range(len(cards)), key=lambda i: cards[i].route_id):
+            card, n = cards[i], ns[i]
             await conn.execute(
                 "INSERT INTO burned_routes (route_id) VALUES ($1) ON CONFLICT DO NOTHING", card.route_id
+            )
+            # The box waiting for this phone can never be collected now. Clear it BEFORE the
+            # delete (see Lock order). No "key_box IS NOT NULL" filter on purpose: the
+            # statement must always lock the partner row, so it waits for a reseal in flight.
+            await conn.execute(
+                "UPDATE slots SET key_box = NULL WHERE route_id = $1 AND n <> $2", card.route_id, n
             )
             # The slot's mailbox goes with it (foreign key cascade). The partner's slot stays.
             await conn.execute("DELETE FROM slots WHERE route_id = $1 AND n = $2", card.route_id, n)
