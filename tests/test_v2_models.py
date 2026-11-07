@@ -112,7 +112,7 @@ def test_key_box_refuses_bad_values_with_fixed_text(bad):
     if isinstance(bad, str):
         assert "key_box must be 380 Base64 characters" in text
     else:
-        assert "string" in text and "key_box must be 380" not in text
+        assert "valid string" in text and "key_box must be 380" not in text
     refused(V2JoinRequest, {**base, "key_box": bad}, [SEALED_PUSH[:40]])
 
 

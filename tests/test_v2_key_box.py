@@ -418,6 +418,7 @@ def test_forget_and_confirm_do_not_deadlock(client):
 
 def test_both_phones_forgetting_at_once_do_not_deadlock(client):
     a, b = pair(client)
+    assert stored_box(a) == a["key_box"] and stored_box(b) == b["key_box"]
     _no_500(gather(client, [("/v2/forget", {"cards": [proof(a)]}), ("/v2/forget", {"cards": [proof(b)]})]))
     assert slot_count(a) == "0"
     assert sql(f"SELECT COUNT(*) FROM burned_routes WHERE route_id = '{a['route_id']}'") == "1"
@@ -437,6 +438,7 @@ def test_forget_notify_confirm_and_reseal_over_two_cards_in_opposite_order_do_no
     pa, pb = pair(client, "pink")
     ba, bb = pair(client, "blue")
     plain = ("route_id", "slot_secret", "sealed_push")
+    assert all(stored_box(c) == c["key_box"] for c in (pa, pb, ba, bb))
     deliveries = [_delivery(pb, pa["seal_key"]), _delivery(bb, ba["seal_key"])]
     calls = [
         ("/v2/forget", {"cards": [proof(ba), proof(pa)]}),
