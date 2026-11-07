@@ -118,12 +118,12 @@ Hex is lowercase, no `0x`, no colons.
 
 ### 4.1 Keys
 
-All keys come from the card's 16-byte `TOKEN` with HKDF-SHA256 (RFC 5869): IKM = `TOKEN` (the 16 raw bytes), salt absent, which RFC 5869 defines as 32 zero bytes (HashLen), output length 32 bytes, and one `info` label (UTF-8, no terminator) per output.
+Card keys come from the card's 16-byte `TOKEN` with HKDF-SHA256 (RFC 5869): IKM = `TOKEN` (the 16 raw bytes), salt absent, which RFC 5869 defines as 32 zero bytes (HashLen), output length 32 bytes, and one `info` label (UTF-8, no terminator) per output.
 
 | Value | `info` | Use |
 |---|---|---|
 | `route_id` | `aftercare/v2/route` | Sent as 64 hex. Replaces `et_hash`. |
-| `seal_key` | `aftercare/v2/seal` | 64 hex. Sent only inside `/notify`, never stored by the server. |
+| `box_key` | `aftercare/v2/keybox` | Locks the key box. Never leaves the phones. |
 | `msg_key` | `aftercare/v2/msg` | Never leaves the phones. Message payloads use it instead of v1's `enc_key`, with the same padded v2 message plaintext as §2. |
 
 `slot_secret` is 32 bytes per phone per card, sent as 64 hex. The server stores only `SHA-256` of the 32 raw bytes (`slot_hash`, 64 hex). Recommended derivation (phone side):
@@ -134,6 +134,16 @@ slot_secret = HKDF-SHA256(IKM = install_secret, salt = route_id bytes, info = "a
 
 `install_secret` is 32 random bytes kept in the Keychain/Keystore. The salt is the **32 raw bytes** of `route_id`, not its 64-character hex string. The secret survives a reinstall (Keychain) and two cards still can't be linked.
 
+Each phone seals its push address with a key **of its own**, `own_seal_key`: 32 bytes per phone per card, 64 hex. Recommended derivation (phone side; the server can't tell):
+
+```
+own_seal_key = HKDF-SHA256(IKM = install_secret, salt = route_id bytes, info = "aftercare/v2/own-seal")
+```
+
+The salt is again the 32 raw bytes of `route_id`. Like `slot_secret`, it survives a reinstall (Keychain) and two cards still can't be linked. It is **fixed for a card**: a phone never picks a new one.
+
+The card-derived seal key row is removed: nothing derives a seal key from the `TOKEN` any more. A phone hands its `own_seal_key` to its partner once, in a key box (below).
+
 ### 4.2 Sealed push address
 
 Plaintext is UTF-8 JSON with no whitespace (`separators=(",",":")`), keys in the order `p`, `t`, `l`:
@@ -142,15 +152,23 @@ Plaintext is UTF-8 JSON with no whitespace (`separators=(",",":")`), keys in the
 {"p":"ios"|"android","t":"<push token>","l":"en"|"de"}
 ```
 
-The server accepts any key order; phones must use this one so the test vector reproduces. The JSON is zero-padded (`0x00`) to **exactly 256 bytes**. Cipher: AES-256-GCM with `seal_key`, a fresh random 12-byte nonce, no AAD. `sealed_push` = standard Base64 (with `=` padding) of `nonce || ciphertext || tag` = 12 + 256 + 16 = 284 bytes = always **380 characters**, the same size as a message, so every opaque value looks alike.
+The server accepts any key order; phones must use this one so the test vector reproduces. The JSON is zero-padded (`0x00`) to **exactly 256 bytes**. Cipher: AES-256-GCM with the phone's **own** `own_seal_key`, a fresh random 12-byte nonce, no AAD. `sealed_push` = standard Base64 (with `=` padding) of `nonce || ciphertext || tag` = 12 + 256 + 16 = 284 bytes = always **380 characters**, the same size as a message, so every opaque value looks alike.
 
 The token must pass the server's format rule (`app/push_tokens.py`). A token too long to fit 256 bytes can't be sealed: the JSON overhead is 27 bytes for `ios` and 31 for `android`, so the longest token that fits is 229 (ios) or 225 (android) characters. The ios format rule caps tokens at 200 anyway.
+
+### Key box
+
+A phone gives its partner `own_seal_key` through the server in a **key box**. Plaintext is UTF-8 JSON with no whitespace, `{"k":"<own_seal_key, 64 hex>"}` (72 bytes), zero-padded (`0x00`) to **exactly 256 bytes**. Cipher: AES-256-GCM with `box_key`, a fresh random 12-byte nonce, no AAD. The key box is standard Base64 of `nonce || ciphertext || tag` = 284 bytes = always **380 characters**, like every other opaque value.
+
+Lifecycle: stored when the phone joins, handed to the partner by `/v2/inbox`, deleted by the partner's `/v2/keys/confirm`. It is sent again on reseal only to share again. The server deletes it with the slot (forget, expiry).
+
+**Remaining window.** Until the partner confirms (this includes the time before the partner has joined), a database copy plus the card opens the key box, and so the push address. After the partner confirms, a database copy plus the card opens nothing. One gap remains: when a phone forgets a card, the box its partner left for it stays on the partner's row until that slot expires (180 days).
 
 ### 4.3 Endpoints
 
 - `POST /v2/slots {route_id, slot_secret, sealed_push}` → `200` joined or re-scanned (same secret: sealed push replaced, expiry not extended); `409 code_in_use` for a full or burned card (identical answer). Optional `new_install: true` bumps a daily counter.
 - `POST /v2/slots/reseal {cards:[{route_id, slot_secret, sealed_push}]}` (≤ 100): new push token or language. Clears the slot's dead mark.
-- `POST /v2/notify {campaign_id, deliveries:[{route_id, slot_secret, seal_key, payload}]}`: unique `route_id`s, ≤ 100 deliveries, exact lengths. One transaction claims the campaign id, checks each sender slot by (`route_id`, `slot_hash`), bumps its send counters (`429` when over the per-card limit: **2 per day and 4 per 30 days per slot**), and stores a mailbox row for the other slot if there is one. After commit, it opens each recipient's seal and wakes it. Response `{status, sent, waiting}`. `409 campaign_already_used` on a reused campaign id: the app treats it as "already sent".
+- `POST /v2/notify {campaign_id, deliveries:[{route_id, slot_secret, seal_key, payload}]}` (`seal_key` carries the **partner's** own seal key, taken from the key box): unique `route_id`s, ≤ 100 deliveries, exact lengths. One transaction claims the campaign id, checks each sender slot by (`route_id`, `slot_hash`), bumps its send counters (`429` when over the per-card limit: **2 per day and 4 per 30 days per slot**), and stores a mailbox row for the other slot if there is one. After commit, it opens each recipient's seal and wakes it. Response `{status, sent, waiting}`. `409 campaign_already_used` on a reused campaign id: the app treats it as "already sent".
 - `POST /v2/inbox {cards:[{route_id, slot_secret}], first_open_today?, first_open_this_month?}` → `{notifications:[{id, enc}], cards:[{route_id, connected}]}`. The two optional booleans bump daily counters only.
 - `POST /v2/inbox/confirm {cards:[…], ids:[…]}`: deletes only ids that belong to the proven slots.
 - `POST /v2/forget {cards:[…]}`: burns each route and deletes each slot (its mailbox cascades).
@@ -178,7 +196,11 @@ Answers (`detail` is fixed text and never quotes input):
 - On `503 busy`, nothing was stored: retry later with the same body and the same `campaign_id`.
 - Call `/v2/slots/reseal` when the push token or language changes.
 - Send the usage booleans at most once per day / month.
-- Use a fresh random 12-byte nonce for every seal and every message. Both phones on a card share `seal_key` and `msg_key`, so a reused nonce breaks AES-GCM. The vector nonces below are for tests only.
+- Use a fresh random 12-byte nonce for every seal, key box and message. Both phones on a card share `msg_key` and `box_key`, so a reused nonce breaks AES-GCM. The vector nonces below are for tests only.
+- Store the partner's key (Keychain) **before** calling `/v2/keys/confirm`.
+- A box can arrive again after you confirmed (the partner shared it again). Overwrite the stored key and confirm again.
+- Send `key_box` on reseal only to share again; it reopens the window until the partner confirms.
+- Notify with the partner's key, never your own.
 
 ### 4.5 Test vectors
 
@@ -186,12 +208,26 @@ Checked by `tests/test_v2_contract.py`, which recomputes every value and fails i
 
 - `TOKEN` = `000102030405060708090a0b0c0d0e0f`
 - `route_id` = `7a4626761e714da82b642e9e700c6c96149003b47a360cc7a36568c0e5cedfd0`
-- `seal_key` = `5bc9124fc1d449fa5d4925b0efc0e7d2d50e8b36b06d10abd950327a23124392`
+- `box_key` = `06cea07e18e7ded32a7300b5d327c1fea87d43c6235e0b9af249f41270f7299d`
 - `msg_key` = `45948aa1f2bf3af95770c57fd502e27f43e63756100406aac6862a780889f233`
 - `install_secret` = `202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f`
 - `slot_secret` = `811ebc9091ea9e63aeccbcbdbb6571ca4b0af91b5e3be408073e08b4fa8eaae7`
+- `own_seal_key` = `ca146799348592b6e94ef926a1fe2757cb89a5bb2e28341cb050df5ae5d92f3a`
 - `slot_hash` = `22cddc42ca0f0cfa4959482778b43a7780f3c09a30eb5ed559d9a0980a01c2bc`
-- nonce = `b0b1b2b3b4b5b6b7b8b9babb`
+- key box nonce = `c0c1c2c3c4c5c6c7c8c9cacb`
+- key box plaintext (72 bytes), then 184 zero bytes:
+
+```
+{"k":"ca146799348592b6e94ef926a1fe2757cb89a5bb2e28341cb050df5ae5d92f3a"}
+```
+
+- `key_box`:
+
+```
+wMHCw8TFxsfIycrL2QBa1cfyn6fIkBEj2mkBpWprUaRvTKkefCX92gVdfiebxutEgpOfriOf/tabEEdnGr51oFLRS77YnQW9rpMyHUnGM4TYpxIuB5SUeWwg0r2aBX9BlsuZM48XHqf0qyuqx6if32TUblq4s8mK/9RgqLwI6UazW+N0x4aQIEa0K8Yj0pq0KbCr65sXyfAofM4yfyT8Vs6wT9QFe07V98u2BWz2L6rmhgSHAgzhKMgstrvwVD4/lhdrvjHosXNeW4AqR3fS4luUvdTvUbPouEgzDSgSbW0fZpdKkat/uEbV5UP+AxPMWD/MJqTjP5bkJsgG+zxG9L/hyGXHoTCdaAC8Mr8gsr0EZWpoy+H6hYfRnh0=
+```
+
+- sealed push nonce = `b0b1b2b3b4b5b6b7b8b9babb`, sealed with `own_seal_key`
 - sealed JSON (91 bytes), then 165 zero bytes:
 
 ```
@@ -201,5 +237,5 @@ Checked by `tests/test_v2_contract.py`, which recomputes every value and fails i
 - `sealed_push`:
 
 ```
-sLGys7S1tre4ubq7/v9bvO6kelsER+cnlRIpCGbvjBNUt/fMYU6iTFzKYraGn8qu4n5ZXN2yqRxlltR5IyaG25z+FhLUXzJp6Wjomhw2mZZMLX3Hb73L6UBMAXcJUTRs3Z7hF+DfGkdeEEcgI+wx7YwGet/82D507A2fnlfungKrYJYtQ/usfrLMWXEpZ/PowVcFhA1zKQjUzJuq9FHtZfiBI/9Pwpq3Zmo9anqd6EoeRxGJJKbFslCoYGeY4b7Gm+hzRtZvbcUkAfTTnvReI7JlGOdvypMSs/SZLOE6w8tV0fZ6yNl6yd9fZ0gnYen2NmkvpLWsB4gsKufGX+o4AFLD9BTnVnbpJE/3whF9k93RJ3DCllZ/X2HIQmM=
+sLGys7S1tre4ubq76b4pTg2MWMtWKGIsD3d3czUZBn3KaX8cMXbV2sJFyI1equ7IwbRZwLgc45PoI9srW/peiCivs1XI3Haw0g+Jmsge0146mZh7mURJerU5Dy7B4Lroh6oiBYPh+6EipAiWlCw1kx7GNVIi6EB4CW9ZN9T0XCch2nvXIGwQ+VEzA7KjX8XwTdf5jMAiObk/u9nHsTFgrXWIhjmeuy6i6Hgch5GIumjoedR+00bKRtcGf+nEv2tVzv2LXUW4h29XaCbTJ8u9wzWP5BaG8Ss8ToiF4M87NfJO2mIx3oly2QS2xJNwMefdLdifOVXajyVUgeeITQuCyL1BEUhFUp1mkTD8Mm5YKssuKnK1osZDcEtjAa8=
 ```
