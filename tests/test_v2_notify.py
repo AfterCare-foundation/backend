@@ -5,13 +5,13 @@ import logging
 from uuid import uuid4
 
 from app.services.push import PUSH_DEAD_TOKEN, PUSH_OK
-from tests.conftest import payload_for, post_concurrently, push_token_for, sha256_hex, sql, v2_card
+from tests.conftest import JOIN_KEYS, payload_for, post_concurrently, push_token_for, sha256_hex, sql, v2_card
 
 PAYLOAD = payload_for("v2")  # 380 Base64 chars
 
 
 def join(client, c):
-    r = client.post("/v2/slots", json={k: c[k] for k in ("route_id", "slot_secret", "sealed_push")})
+    r = client.post("/v2/slots", json={k: c[k] for k in JOIN_KEYS})
     assert r.status_code == 200, r.text
 
 

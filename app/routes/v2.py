@@ -12,6 +12,7 @@ from app.models import (
     V2ForgetRequest,
     V2InboxRequest,
     V2JoinRequest,
+    V2KeysConfirmRequest,
     V2NotifyRequest,
     V2ResealRequest,
 )
@@ -58,6 +59,12 @@ async def inbox(body: V2InboxRequest, conn: asyncpg.Connection = Depends(get_db)
 @router.post("/inbox/confirm")
 async def inbox_confirm(body: V2ConfirmRequest, conn: asyncpg.Connection = Depends(get_db)):
     return await v2_flow.confirm_messages(conn, body)
+
+
+@router.post("/keys/confirm")
+async def keys_confirm(body: V2KeysConfirmRequest, conn: asyncpg.Connection = Depends(get_db)):
+    await v2_flow.confirm_keys(conn, body.cards)
+    return {"status": "ok"}
 
 
 @router.post("/forget")

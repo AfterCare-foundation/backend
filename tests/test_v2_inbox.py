@@ -8,7 +8,7 @@ import httpx
 
 from app.main import app
 
-from tests.conftest import payload_for, sha256_hex, sql, v2_card
+from tests.conftest import JOIN_KEYS, payload_for, sha256_hex, sql, v2_card
 from tests.test_v2_notify import delivery, join, notify, pair
 
 
@@ -69,7 +69,7 @@ def test_unproven_card_fails_the_whole_inbox_request(client, sent):
 def test_connected_flips_when_the_partner_joins(client, sent):
     join(client, v2_card("pink", "a"))
     assert inbox(client, ("pink", "a")).json()["cards"] == [
-        {"route_id": v2_card("pink", "a")["route_id"], "connected": False}
+        {"route_id": v2_card("pink", "a")["route_id"], "connected": False, "partner_key_box": None}
     ]
     join(client, v2_card("pink", "b"))
     assert inbox(client, ("pink", "a")).json()["cards"][0]["connected"] is True
@@ -131,7 +131,7 @@ def test_forget_removes_the_slot_burns_the_card_and_keeps_the_partner(client, se
     # Nothing but burned_routes mentions the route together with the forgotten slot.
     assert a_hash not in all_tables_except("burned_routes")
 
-    r = client.post("/v2/slots", json={k: v2_card("pink", "new")[k] for k in ("route_id", "slot_secret", "sealed_push")})
+    r = client.post("/v2/slots", json={k: v2_card("pink", "new")[k] for k in JOIN_KEYS})
     assert (r.status_code, r.json()) == (409, {"detail": "code_in_use"})
     # The partner still works, and forgetting again needs a proven slot.
     assert inbox(client, ("pink", "b")).status_code == 200

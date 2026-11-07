@@ -8,6 +8,8 @@
 #
 # Lock order: any path that locks several slot rows takes them in sorted
 # route_id order (prove_cards does), so two v2 requests cannot deadlock.
+# confirm_keys locks only the partners' rows, also sorted; reseal and forget lock
+# only the caller's own rows, and notify's FOR KEY SHARE does not conflict with it.
 
 import logging
 
@@ -92,11 +94,11 @@ async def join_slot(conn: asyncpg.Connection, body) -> None:
             # created_date is left alone: a re-scan does not extend expiry.
             rescanned = await conn.fetchval(
                 """
-                UPDATE slots SET sealed_push = $3, dead_since = NULL
+                UPDATE slots SET sealed_push = $3, key_box = $4, dead_since = NULL
                 WHERE route_id = $1 AND slot_hash = $2
                 RETURNING n
                 """,
-                body.route_id, hashed, body.sealed_push,
+                body.route_id, hashed, body.sealed_push, body.key_box,
             )
             if rescanned is None:
                 # A re-scan is not a new slot, so only a real join is counted. The unit is
@@ -116,8 +118,9 @@ async def join_slot(conn: asyncpg.Connection, body) -> None:
                     try:
                         async with conn.transaction():
                             await conn.execute(
-                                "INSERT INTO slots (route_id, n, slot_hash, sealed_push) VALUES ($1, $2, $3, $4)",
-                                body.route_id, free_n, hashed, body.sealed_push,
+                                "INSERT INTO slots (route_id, n, slot_hash, sealed_push, key_box) "
+                                "VALUES ($1, $2, $3, $4, $5)",
+                                body.route_id, free_n, hashed, body.sealed_push, body.key_box,
                             )
                     except asyncpg.UniqueViolationError:
                         # Two different routes with one hash hold different advisory locks.
@@ -146,8 +149,9 @@ async def reseal_cards(conn: asyncpg.Connection, cards) -> None:
         ns = await prove_cards(conn, cards, lock=True)
         for card, n in zip(cards, ns):
             await conn.execute(
-                "UPDATE slots SET sealed_push = $3, dead_since = NULL WHERE route_id = $1 AND n = $2",
-                card.route_id, n, card.sealed_push,
+                "UPDATE slots SET sealed_push = $3, key_box = COALESCE($4, key_box), dead_since = NULL "
+                "WHERE route_id = $1 AND n = $2",
+                card.route_id, n, card.sealed_push, card.key_box,
             )
 
 
@@ -262,10 +266,15 @@ async def fetch_inbox(conn: asyncpg.Connection, body) -> dict:
     )
     cards = []
     for card, n in zip(body.cards, ns):
-        connected = await conn.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM slots WHERE route_id = $1 AND n <> $2)", card.route_id, n
+        # The partner's box only: never the caller's own.
+        partner = await conn.fetchrow(
+            "SELECT key_box FROM slots WHERE route_id = $1 AND n <> $2", card.route_id, n
         )
-        cards.append({"route_id": card.route_id, "connected": connected})
+        cards.append({
+            "route_id": card.route_id,
+            "connected": partner is not None,
+            "partner_key_box": partner["key_box"] if partner is not None else None,
+        })
     if body.first_open_today:
         await stats.bump(conn, stats.FIRST_OPEN_TODAY)
     if body.first_open_this_month:
@@ -287,6 +296,22 @@ async def confirm_messages(conn: asyncpg.Connection, body) -> dict:
     deleted = int(result.split()[-1])
     await stats.bump(conn, stats.MESSAGES_COLLECTED, deleted)
     return {"status": "ok", "deleted": deleted}
+
+
+async def confirm_keys(conn: asyncpg.Connection, cards) -> None:
+    """Delete the partner's key box on each proven card. Idempotent; returns no count.
+
+    The caller's own rows are proved but not locked: the only rows locked here are
+    the partners', in sorted route_id order. Locking the caller's row too would let
+    two phones confirming one card each hold their own row and wait for the other's.
+    """
+    async with conn.transaction():
+        ns = await prove_cards(conn, cards)
+        for i in sorted(range(len(cards)), key=lambda i: cards[i].route_id):
+            await conn.execute(
+                "UPDATE slots SET key_box = NULL WHERE route_id = $1 AND n <> $2 AND key_box IS NOT NULL",
+                cards[i].route_id, ns[i],
+            )
 
 
 async def forget_cards(conn: asyncpg.Connection, cards) -> None:

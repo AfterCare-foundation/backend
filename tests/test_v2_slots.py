@@ -1,10 +1,10 @@
 """POST /v2/slots and /v2/slots/reseal."""
 
-from tests.conftest import post_concurrently, sha256_hex, sql, v2_card
+from tests.conftest import JOIN_KEYS, post_concurrently, sha256_hex, sql, v2_card
 
 
 def join(client, c, **extra):
-    body = {k: c[k] for k in ("route_id", "slot_secret", "sealed_push")}
+    body = {k: c[k] for k in JOIN_KEYS}
     return client.post("/v2/slots", json={**body, **extra})
 
 
@@ -37,14 +37,14 @@ def test_same_slot_hash_on_another_route_is_code_in_use(client):
 
 
 def test_concurrent_first_scans_both_succeed_and_a_third_is_refused(client):
-    bodies = [{k: v2_card("pink", p)[k] for k in ("route_id", "slot_secret", "sealed_push")} for p in "abc"]
+    bodies = [{k: v2_card("pink", p)[k] for k in JOIN_KEYS} for p in "abc"]
     results = post_concurrently(client, "/v2/slots", bodies)
     assert sorted(r.status_code for r in results) == [200, 200, 409]
     assert sql("SELECT string_agg(n::text, ',' ORDER BY n) FROM slots") == "1,2"
 
 
 def test_concurrent_scans_of_two_cards_dont_interfere(client):
-    bodies = [{k: v2_card(card, p)[k] for k in ("route_id", "slot_secret", "sealed_push")}
+    bodies = [{k: v2_card(card, p)[k] for k in JOIN_KEYS}
               for card in ("x", "y") for p in "ab"]
     results = post_concurrently(client, "/v2/slots", bodies)
     assert [r.status_code for r in results] == [200] * 4
@@ -128,10 +128,10 @@ def test_wrong_secret_and_unknown_route_answer_alike(client):
 def test_422_leaks_no_input(client):
     c = v2_card("pink", "a")
     bad_secret = c["slot_secret"].upper()
-    r = client.post("/v2/slots", json={"route_id": c["route_id"], "slot_secret": bad_secret, "sealed_push": c["sealed_push"]})
+    r = client.post("/v2/slots", json={**{k: c[k] for k in JOIN_KEYS}, "slot_secret": bad_secret})
     assert r.status_code == 422
     for secret in (bad_secret, c["route_id"], c["sealed_push"]):
         assert secret not in r.text
-    r = client.post("/v2/slots", json={**{k: c[k] for k in ("route_id", "slot_secret", "sealed_push")}, "extra": c["slot_secret"]})
+    r = client.post("/v2/slots", json={**{k: c[k] for k in JOIN_KEYS}, "extra": c["slot_secret"]})
     assert r.status_code == 422
     assert c["slot_secret"] not in r.text

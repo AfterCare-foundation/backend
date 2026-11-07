@@ -266,11 +266,28 @@ class V2SealedCard(V2Card):
 
 
 class V2JoinRequest(V2SealedCard):
+    key_box: str
     new_install: StrictBool = False
+
+    @field_validator("key_box")
+    @classmethod
+    def validate_key_box(cls, v):
+        return require_blob("key_box", v)
+
+
+class V2ResealCard(V2SealedCard):
+    key_box: str | None = None
+
+    @field_validator("key_box")
+    @classmethod
+    def validate_key_box(cls, v):
+        if v is None:  # null counts as absent: the stored box stays
+            return None
+        return require_blob("key_box", v)
 
 
 class V2ResealRequest(_V2Model):
-    cards: list[V2SealedCard] = Field(min_length=1, max_length=100)
+    cards: list[V2ResealCard] = Field(min_length=1, max_length=100)
 
     @model_validator(mode="after")
     def validate_unique(self):
@@ -322,4 +339,8 @@ class V2ConfirmRequest(V2CardsRequest):
 
 
 class V2ForgetRequest(V2CardsRequest):
+    pass
+
+
+class V2KeysConfirmRequest(V2CardsRequest):
     pass
