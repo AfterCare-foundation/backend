@@ -22,11 +22,12 @@
 # - Our own confirm or reseal locks one side's rows (sorted), none of our other rows.
 # - Another forget: the advisory locks serialize forgets sharing a route; forgets on
 #   disjoint routes share no rows.
+# - The TTL cleanup (app/cron.py) skips locked rows (SKIP LOCKED), so it never waits
+#   on a slot a request holds.
 # Clear before delete: deleting first would hold FU on our row while waiting for the
 # partner row a notify holds, and that notify waits for KS on ours.
-# Known exceptions (Postgres aborts one side after deadlock_timeout): one request set
-# holding both slots of one card (a self-race), and the TTL cron's unordered
-# multi-row DELETE.
+# Known exception (Postgres aborts one side after deadlock_timeout): one request set
+# holding both slots of one card (a self-race).
 
 import logging
 
