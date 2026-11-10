@@ -84,7 +84,14 @@ async def cleanup_expired_subscriptions():
                 return
             cutoff = datetime.now(timezone.utc).date() - timedelta(days=settings.subscription_ttl_days)
             result = await conn.execute(
-                "DELETE FROM token_subscriptions WHERE created_date < $1",
+                """
+                DELETE FROM token_subscriptions
+                WHERE (et_hash, push_id_hash) IN (
+                    SELECT et_hash, push_id_hash FROM token_subscriptions
+                    WHERE created_date < $1
+                    FOR UPDATE SKIP LOCKED
+                )
+                """,
                 cutoff,
             )
             deleted = result.split()[-1]
@@ -102,7 +109,11 @@ async def cleanup_expired_subscriptions():
             result = await conn.execute(
                 """
                 UPDATE token_subscriptions SET push_token = ''
-                WHERE dead_since IS NOT NULL AND dead_since < $1 AND push_token <> ''
+                WHERE (et_hash, push_id_hash) IN (
+                    SELECT et_hash, push_id_hash FROM token_subscriptions
+                    WHERE dead_since IS NOT NULL AND dead_since < $1 AND push_token <> ''
+                    FOR NO KEY UPDATE SKIP LOCKED
+                )
                 """,
                 dead_cutoff,
             )
@@ -113,18 +124,31 @@ async def cleanup_expired_subscriptions():
 
             # Messages nobody fetched in time.
             result = await conn.execute(
-                "DELETE FROM mailbox WHERE created_date < CURRENT_DATE - $1::int",
+                """
+                DELETE FROM mailbox
+                WHERE id IN (
+                    SELECT id FROM mailbox
+                    WHERE created_date < CURRENT_DATE - $1::int
+                    FOR UPDATE SKIP LOCKED
+                )
+                """,
                 settings.mailbox_ttl_days,
             )
             await stats.bump(conn, stats.MESSAGES_EXPIRED, int(result.split()[-1]))
 
             # v2 tables (invariant 5). Messages first, so an expiring slot's messages are
             # counted here rather than silently removed by the foreign key cascade.
+            # Every expiry write here skips rows a live request holds (SKIP LOCKED); a
+            # skipped row goes on the next daily run, so the job never waits in a lock cycle.
             result = await conn.execute(
                 """
                 DELETE FROM slot_mailbox
-                WHERE created_date < CURRENT_DATE - $1::int
-                   OR (route_id, n) IN (SELECT route_id, n FROM slots WHERE created_date < CURRENT_DATE - $2::int)
+                WHERE id IN (
+                    SELECT id FROM slot_mailbox
+                    WHERE created_date < CURRENT_DATE - $1::int
+                       OR (route_id, n) IN (SELECT route_id, n FROM slots WHERE created_date < CURRENT_DATE - $2::int)
+                    FOR UPDATE SKIP LOCKED
+                )
                 """,
                 settings.mailbox_ttl_days,
                 settings.subscription_ttl_days,
@@ -132,7 +156,14 @@ async def cleanup_expired_subscriptions():
             await stats.bump(conn, stats.MESSAGES_EXPIRED, int(result.split()[-1]))
 
             result = await conn.execute(
-                "DELETE FROM slots WHERE created_date < CURRENT_DATE - $1::int",
+                """
+                DELETE FROM slots
+                WHERE (route_id, n) IN (
+                    SELECT route_id, n FROM slots
+                    WHERE created_date < CURRENT_DATE - $1::int
+                    FOR UPDATE SKIP LOCKED
+                )
+                """,
                 settings.subscription_ttl_days,
             )
             if int(result.split()[-1]) > 0:
@@ -157,16 +188,44 @@ async def cleanup_expired_subscriptions():
                 campaign_cutoff,
             )
 
-            await conn.execute(
-                """
-                DELETE FROM devices
-                WHERE push_id_hash NOT IN (
-                    SELECT DISTINCT push_id_hash FROM token_subscriptions
+            # Orphan devices: lock the candidates first (a subscription or message insert
+            # needs a key-share lock on the device, so it then waits on us, never the
+            # reverse), then re-check on fresh snapshots so a subscription that committed
+            # a moment ago keeps its device. Their messages used to go by cascade.
+            orphan_ids = [
+                r["push_id_hash"]
+                for r in await conn.fetch(
+                    """
+                    SELECT push_id_hash FROM devices
+                    WHERE created_date < $1
+                      AND push_id_hash NOT IN (SELECT DISTINCT push_id_hash FROM token_subscriptions)
+                    FOR UPDATE SKIP LOCKED
+                    """,
+                    cutoff,
                 )
-                AND created_date < $1
-                """,
-                cutoff,
-            )
+            ]
+            if orphan_ids:
+                await conn.execute(
+                    """
+                    DELETE FROM mailbox
+                    WHERE id IN (
+                        SELECT m.id FROM mailbox m
+                        WHERE m.push_id_hash = ANY($1::char(64)[])
+                          AND NOT EXISTS (SELECT 1 FROM token_subscriptions s WHERE s.push_id_hash = m.push_id_hash)
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    """,
+                    orphan_ids,
+                )
+                await conn.execute(
+                    """
+                    DELETE FROM devices d
+                    WHERE d.push_id_hash = ANY($1::char(64)[])
+                      AND NOT EXISTS (SELECT 1 FROM token_subscriptions s WHERE s.push_id_hash = d.push_id_hash)
+                      AND NOT EXISTS (SELECT 1 FROM mailbox m WHERE m.push_id_hash = d.push_id_hash)
+                    """,
+                    orphan_ids,
+                )
 
             # Today's totals, taken after the cleanup.
             await stats.record_snapshot(conn)
