@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from tests.conftest import payload_for, sha256_hex, sql, subscribe, waiting
+from tests.conftest import payload_for
 
 TOKEN = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
 NONCE = bytes.fromhex("a0a1a2a3a4a5a6a7a8a9aaab")
@@ -57,28 +57,6 @@ def test_crypto_md_contains_the_vector_payload():
     assert VECTOR_PAYLOAD in CRYPTO_MD.read_text(encoding="utf-8")
 
 
-def _post(client, payload: str):
-    body = {
-        "sender_push_id_hash": sha256_hex("push:alice"),
-        "device_credential": sha256_hex("secret:alice"),
-        "campaign_id": str(uuid4()),
-        "deliveries": [{"et_hash": sha256_hex("card:pink"), "encrypted_payload": payload}],
-    }
-    return client.post("/notify", json=body)
-
-
-def _two_phones(client):
-    subscribe(client, device="alice", card="pink")
-    subscribe(client, device="bob", card="pink")
-
-
-def test_notify_accepts_the_vector_payload(client, sent):
-    _two_phones(client)
-    response = _post(client, VECTOR_PAYLOAD)
-    assert response.status_code == 200, response.text
-    assert waiting(client, device="bob") == [VECTOR_PAYLOAD]
-
-
 def _bad_payloads():
     good = payload_for("pink")
     assert len(good) == 380 and good.endswith("=") and not good.endswith("==")
@@ -100,41 +78,3 @@ def _bad_payloads():
 BAD = _bad_payloads()
 
 
-@pytest.mark.parametrize("name", list(BAD))
-def test_notify_refuses_anything_but_one_padded_message(client, sent, caplog, name):
-    bad = BAD[name]
-    _two_phones(client)
-    with caplog.at_level(logging.DEBUG):
-        start = time.perf_counter()
-        response = _post(client, bad)
-        elapsed = time.perf_counter() - start
-
-    assert response.status_code == 422, response.text
-    errors = response.json()["detail"]
-    assert len(errors) == 1
-    assert errors[0]["type"] == "value_error"
-    assert errors[0]["msg"].endswith(FIXED_MESSAGE)
-    assert errors[0]["loc"] == ["body", "deliveries", 0, "encrypted_payload"]
-    if len(bad) > 20:
-        assert bad not in response.text
-        assert bad not in caplog.text
-    assert sql("SELECT count(*) FROM mailbox") == "0"
-    assert sent == []
-    if len(bad) >= 100_000:
-        assert elapsed < 2
-
-
-def test_a_wrong_payload_in_one_delivery_stores_nothing_for_the_others(client, sent):
-    _two_phones(client)
-    subscribe(client, device="cara", card="green")
-    body = {
-        "sender_push_id_hash": sha256_hex("push:alice"),
-        "device_credential": sha256_hex("secret:alice"),
-        "campaign_id": str(uuid4()),
-        "deliveries": [
-            {"et_hash": sha256_hex("card:pink"), "encrypted_payload": payload_for("pink")},
-            {"et_hash": sha256_hex("card:green"), "encrypted_payload": payload_for("green")[:-1]},
-        ],
-    }
-    assert client.post("/notify", json=body).status_code == 422
-    assert sql("SELECT count(*) FROM mailbox") == "0"

@@ -13,9 +13,8 @@ from app.body_limit import LimitRequestBody
 import app.database as database
 from app.config import settings
 from app.database import init_db, close_db
-from app.routes import subscribe, notify, push_id, inbox, v2
 from app import cron
-from app.services import alerts, breakers, push, v2_retry
+from app.services import alerts, breakers, push
 
 # Status and our own messages only. No request bodies, no client IPs.
 logging.basicConfig(
@@ -39,25 +38,18 @@ async def lifespan(app: FastAPI):
     alerts.log_startup_state()
     breakers.reset_all()
 
-    dispatcher_task = None
     cleanup_task = None
-    retry_task = None
     if settings.run_background_jobs:
-        dispatcher_task = asyncio.create_task(cron.run_dispatcher())
         cleanup_task = asyncio.create_task(cron.run_cleanup())
-        # Failed v2 wakes are queued (in memory only) only while this worker runs.
-        v2_retry.queue.active = True
-        retry_task = asyncio.create_task(v2_retry.run_worker())
         logger.info("Background jobs started")
 
     yield
 
-    tasks = [t for t in (dispatcher_task, cleanup_task, retry_task) if t]
+    tasks = [t for t in (cleanup_task,) if t]
     for task in tasks:
         task.cancel()
     # Let the jobs stop before the client and the pool they use are closed.
     await asyncio.gather(*tasks, return_exceptions=True)
-    v2_retry.queue.stop()  # no push token outlives shutdown
     await push.close_apns_client()
     await close_db()
     logger.info("AfterCare backend stopped")
@@ -87,12 +79,6 @@ def app_kwargs(environment: str) -> dict:
 
 
 app = FastAPI(**app_kwargs(settings.environment))
-
-app.include_router(subscribe.router)
-app.include_router(notify.router)
-app.include_router(push_id.router)
-app.include_router(inbox.router)
-app.include_router(v2.router, prefix="/v2")
 
 
 @app.middleware("http")

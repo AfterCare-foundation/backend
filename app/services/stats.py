@@ -19,10 +19,8 @@ logger = logging.getLogger(__name__)
 # Events (a number added each time it happens)
 FIRST_OPEN_TODAY = "first_open_today"              # v2: a phone says it opened the app for the first time today
 FIRST_OPEN_THIS_MONTH = "first_open_this_month"  # v2: ... this month
-NEW_INSTALLS = "new_installs"                    # v2: a phone says this is its first install
 SLOTS_JOINED = "slots_joined"                    # v2: a slot is created on a card
 DEVICES_NEW = "devices_new"                      # first time a device registers
-CODES_JOINED = "codes_joined"                    # a device joins a code
 PAIRINGS_COMPLETED = "pairings_completed"        # a code reaches its second device
 NOTIFY_TAPS = "notify_taps"                      # Notify taps that reached someone
 MESSAGES_SENT = "messages_sent"                  # messages put in mailboxes
@@ -34,11 +32,7 @@ PUSHES_FAILED = "pushes_failed"
 PUSHES_DEAD = "pushes_dead"                      # provider said the token is gone
 BREAKER_TRIPS = "breaker_trips"                  # v2: a global hourly circuit breaker tripped (once per breaker per hour)
 SLOTS_EXPIRED = "slots_expired"                 # v2: a slot reached the 180-day limit
-WAKE_RETRIES_DROPPED = "wake_retries_dropped"    # v2: a failed wake was not queued for retry (queue full)
-WAKE_RETRIES_GIVEN_UP = "wake_retries_given_up"  # v2: a wake failed on every retry for about a day
 DELETE_REQUESTS = "delete_requests"              # "delete my data"
-SUBSCRIPTIONS_EXPIRED = "subscriptions_expired"  # reached the 180-day limit
-TOKENS_WIPED = "tokens_wiped"                    # dead push tokens erased (subscription kept)
 # A delivery alert email of this kind went out today; the once-a-day marker (app/services/alerts.py).
 ALERTS_SENT_PUSH_FAILURES = "alerts_sent_push_failures"
 ALERTS_SENT_BREAKER = "alerts_sent_breaker"
@@ -81,9 +75,11 @@ async def record_snapshot(conn: asyncpg.Connection) -> None:
                 """
                 INSERT INTO daily_stats (day, metric, value)
                 SELECT CURRENT_DATE, m.metric, m.value FROM (
-                    SELECT $1::text AS metric, COUNT(DISTINCT et_hash)::bigint AS value FROM token_subscriptions
-                    UNION ALL SELECT $2, COUNT(*) FROM devices
-                    UNION ALL SELECT $3, COUNT(*) FROM mailbox
+                    SELECT $1::text AS metric,
+                           ((SELECT COUNT(*) FROM waiting_cards WHERE pickup_hash_2 IS NULL)
+                            + (SELECT COUNT(*) FROM burned_cards))::bigint AS value
+                    UNION ALL SELECT $2, COUNT(*) FROM devices3
+                    UNION ALL SELECT $3, COUNT(*) FROM inbox_messages
                 ) m
                 ON CONFLICT (day, metric) DO UPDATE SET value = EXCLUDED.value
                 """,

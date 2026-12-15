@@ -7,16 +7,12 @@
 # connection if it fails.
 
 import asyncio
-import base64
 import hashlib
-import json
 import os
 from urllib.parse import unquote, urlsplit
-from uuid import uuid4
 
 import asyncpg
 import pytest
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 DEFAULT_TEST_DATABASE_URL = "postgresql://aftercare_dev:aftercare_dev_password@localhost:5432/aftercare_test"
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -65,6 +61,9 @@ os.environ["ENVIRONMENT"] = "development"
 # A developer's .env must not turn on real alert mail in tests. Environment
 # variables beat .env, so an empty value here switches alerts off.
 os.environ["ALERT_EMAILS"] = ""
+# Hold and cleanup jobs start only when a test asks for them: a developer's .env
+# must not decide what the tests cover.
+os.environ["RUN_BACKGROUND_JOBS"] = "false"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -126,11 +125,14 @@ def sql(statement: str) -> str:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def migration_011():
-    """Migration 011 (key box) on the guarded test database before any test joins a slot."""
+def migration_012():
+    """Migration 012 (v3 matching) on the guarded test database before any test.
+
+    It drops the old tables and is safe to run again, so every session re-applies it.
+    """
     from pathlib import Path
 
-    script = (Path(__file__).resolve().parent.parent / "migrations" / "011_v2_key_box.sql").read_text(encoding="utf-8")
+    script = (Path(__file__).resolve().parent.parent / "migrations" / "012_matching.sql").read_text(encoding="utf-8")
 
     async def apply():
         conn = await asyncpg.connect(TEST_DATABASE_URL)
@@ -173,92 +175,7 @@ def sent(monkeypatch):
         calls.append({"push_token": push_token, "platform": platform, "lang": lang})
         return PUSH_OK
 
-    monkeypatch.setattr("app.services.notify_flow.send_push", fake)
-    monkeypatch.setattr("app.cron.send_push", fake)
-    monkeypatch.setattr("app.services.v2_flow.send_push", fake)
-    monkeypatch.setattr("app.services.v2_retry.send_push", fake)
     return calls
-
-
-def subscribe(client, *, device: str, card: str, platform: str = "ios", **extra):
-    body = {
-        "et_hash": sha256_hex(f"card:{card}"),
-        "push_id_hash": sha256_hex(f"push:{device}"),
-        "push_token": push_token_for(device),
-        "platform": platform,
-        "device_credential": sha256_hex(f"secret:{device}"),
-        **extra,
-    }
-    response = client.post("/subscribe", json=body)
-    assert response.status_code == 200, response.text
-    return body
-
-
-def payload_for(card: str) -> str:
-    """A valid encrypted_payload (380 Base64 chars = 284 bytes), unique and fixed per card."""
-    seed = hashlib.sha256(f"payload:{card}".encode()).digest()
-    raw = (seed * 9)[:284]
-    return base64.b64encode(raw).decode()
-
-
-def notify(client, *, device: str, card: str, campaign_id: str | None = None):
-    delivery = {
-        "et_hash": sha256_hex(f"card:{card}"),
-        "encrypted_payload": payload_for(card),
-    }
-    body = {
-        "sender_push_id_hash": sha256_hex(f"push:{device}"),
-        "device_credential": sha256_hex(f"secret:{device}"),
-        "campaign_id": campaign_id or str(uuid4()),
-        "deliveries": [delivery],
-    }
-    return client.post("/notify", json=body), body
-
-
-def pull_inbox(client, *, device: str):
-    return client.post(
-        "/inbox",
-        json={
-            "push_id_hash": sha256_hex(f"push:{device}"),
-            "device_credential": sha256_hex(f"secret:{device}"),
-        },
-    )
-
-
-def waiting(client, *, device: str) -> list[str]:
-    """Ciphertexts waiting for this device, oldest first."""
-    response = pull_inbox(client, device=device)
-    assert response.status_code == 200, response.text
-    return [n["enc"] for n in response.json()["notifications"]]
-
-
-def v2_card(card: str, phone: str, platform: str = "ios", lang: str = "en", seal_key: str | None = None) -> dict:
-    """One phone's view of a v2 card: route id, slot secret, seal key and a real sealed push."""
-    seal_key = seal_key or sha256_hex(f"seal:{card}")
-    box_key = sha256_hex(f"box:{card}")
-    plaintext = json.dumps(
-        {"p": platform, "t": push_token_for(phone), "l": lang}, separators=(",", ":")
-    ).encode().ljust(256, b"\x00")
-    nonce = os.urandom(12)
-    sealed = base64.b64encode(nonce + AESGCM(bytes.fromhex(seal_key)).encrypt(nonce, plaintext, None)).decode()
-    return {
-        "route_id": sha256_hex(f"route:{card}"),
-        "slot_secret": sha256_hex(f"slot:{card}:{phone}"),
-        "seal_key": seal_key,
-        "sealed_push": sealed,
-        "box_key": box_key,
-        "key_box": make_key_box(seal_key, box_key),
-    }
-
-
-JOIN_KEYS = ("route_id", "slot_secret", "sealed_push", "key_box")
-
-
-def make_key_box(own_seal_key: str, box_key: str) -> str:
-    """A real key box: {"k": own_seal_key} padded to 256 bytes, AES-256-GCM under box_key."""
-    plaintext = json.dumps({"k": own_seal_key}, separators=(",", ":")).encode().ljust(256, b"\x00")
-    nonce = os.urandom(12)
-    return base64.b64encode(nonce + AESGCM(bytes.fromhex(box_key)).encrypt(nonce, plaintext, None)).decode()
 
 
 def post_concurrently(client, path: str, bodies: list[dict]) -> list:
@@ -270,3 +187,11 @@ def post_concurrently(client, path: str, bodies: list[dict]) -> list:
             return await asyncio.gather(*(ac.post(path, json=b) for b in bodies))
 
     return client.portal.call(run)
+
+
+def payload_for(label: str) -> str:
+    """A valid 380-char Base64 value (284 bytes), unique and fixed per label."""
+    import base64
+
+    seed = hashlib.sha256(f"payload:{label}".encode()).digest()
+    return base64.b64encode((seed * 9)[:284]).decode()
