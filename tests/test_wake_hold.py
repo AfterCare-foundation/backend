@@ -87,6 +87,50 @@ def test_held_wakeups_become_one_push_after_the_hour(client, sent, hold, clock):
     assert sql("SELECT value FROM daily_stats WHERE metric = 'pushes_ok'") == "6"
 
 
+def test_a_wakeup_that_lands_while_the_held_push_is_sending_is_not_lost(client, monkeypatch, hold, clock):
+    from app.services.push import PUSH_OK
+
+    setup_bob(client)
+    bob = raw_hash(device("bob")["device_id"])
+    calls = []
+    during = []
+
+    async def fake(push_token, platform, lang="en"):
+        calls.append(push_token)
+        if len(calls) == 6:  # the held push is in flight: a new wake-up arrives
+            during.append(hold.admit(bob))
+        return PUSH_OK
+
+    monkeypatch.setattr("app.services.v3_flow.send_push", fake)
+    monkeypatch.setattr("app.services.wake_hold.send_push", fake)
+    for i in range(6):
+        buzz(client, label=f"m{i}")
+    assert len(calls) == 5 and hold.drain() == [bob]
+    clock.now += HOLD + 1
+    flush(client, hold.due())
+    assert len(calls) == 6 and during == [False]  # the mid-send wake-up was held, not swallowed
+    assert hold.drain() == [bob]  # and it is still waiting for its own push
+    clock.now += HOLD + 1
+    flush(client, hold.due())
+    assert len(calls) == 7  # the later push goes out
+    assert hold.drain() == []
+
+
+def test_a_failed_held_send_puts_the_phone_back_in_the_hold(client, sent, hold, clock, monkeypatch):
+    setup_bob(client)
+    for i in range(6):
+        buzz(client, label=f"m{i}")
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("push backend down")
+
+    monkeypatch.setattr("app.services.wake_hold.wake_all", boom)
+    clock.now += HOLD + 1
+    with pytest.raises(RuntimeError):
+        flush(client, hold.due())
+    assert hold.due() == hold.drain() and len(hold.drain()) == 1  # still held, retried next tick
+
+
 def test_after_the_hold_is_sent_the_next_wakeup_is_held_again_until_24_hours_pass(client, sent, hold, clock):
     setup_bob(client)
     for i in range(6):

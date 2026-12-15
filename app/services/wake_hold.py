@@ -81,12 +81,24 @@ class WakeHold:
         now = self.clock()
         return [k for k, at in self._held.items() if at <= now]
 
+    def take(self, keys) -> list[str]:
+        """Remove these keys from the hold and return the ones that were held.
+
+        No await in here. Once taken, a new wake-up for the phone is judged afresh
+        by admit() instead of being swallowed by a hold that is already being sent.
+        """
+        return [k for k in keys if self._held.pop(k, None) is not None]
+
     def mark_sent(self, keys) -> None:
         now = self.clock()
         for k in keys:
-            if self._held.pop(k, None) is None:
-                continue
             self._recent.setdefault(k, deque(maxlen=LIMIT)).append(now)
+
+    def restore(self, keys) -> None:
+        """Put taken keys back as due now, so the worker retries them. A newer hold stays."""
+        now = self.clock()
+        for k in keys:
+            self._held[k] = min(self._held.get(k, now), now)
 
     def drain(self) -> list[str]:
         return list(self._held)
@@ -103,23 +115,29 @@ async def send_held(keys: list[str]) -> None:
     """Send one push to each held phone, then forget the hold.
 
     A device deleted meanwhile gets nothing. Only the usual PUSHES_* counters are
-    bumped: no hold metric. mark_sent comes after the send, so a cancel can cause
-    a second buzz, never a lost one.
+    bumped: no hold metric. The keys leave the hold before the first await, so a
+    wake-up that arrives mid-send starts a new hold instead of vanishing. On any
+    error or cancel they go back into the hold: a retry can buzz twice, never
+    lose a buzz.
     """
-    keys = list(keys)
+    keys = tracker.take(list(keys))
     if not keys:
         return
-    async with database.pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT push_token, platform, lang FROM devices3 WHERE device_id_hash = ANY($1::char(64)[])",
-            keys,
-        )
-        results = await wake_all([(r["push_token"], r["platform"], r["lang"]) for r in rows], send=send_push)
-        ok = sum(1 for r in results if r == PUSH_OK)
-        dead = sum(1 for r in results if r == PUSH_DEAD_TOKEN)
-        await stats.bump(conn, stats.PUSHES_OK, ok)
-        await stats.bump(conn, stats.PUSHES_DEAD, dead)
-        await stats.bump(conn, stats.PUSHES_FAILED, len(results) - ok - dead)
+    try:
+        async with database.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT push_token, platform, lang FROM devices3 WHERE device_id_hash = ANY($1::char(64)[])",
+                keys,
+            )
+            results = await wake_all([(r["push_token"], r["platform"], r["lang"]) for r in rows], send=send_push)
+            ok = sum(1 for r in results if r == PUSH_OK)
+            dead = sum(1 for r in results if r == PUSH_DEAD_TOKEN)
+            await stats.bump(conn, stats.PUSHES_OK, ok)
+            await stats.bump(conn, stats.PUSHES_DEAD, dead)
+            await stats.bump(conn, stats.PUSHES_FAILED, len(results) - ok - dead)
+    except BaseException:
+        tracker.restore(keys)
+        raise
     tracker.mark_sent(keys)
 
 
