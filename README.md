@@ -18,11 +18,11 @@ After the two people on a card have swapped contacts and confirmed, the server h
 
 | Table | What it holds, and why | Deleted by |
 |---|---|---|
-| `devices3` | `SHA-256` of the random device id (to address the phone) and of the device credential (to prove updates and "delete my data"), the real push token and platform (Apple/Google need it), the push language, the UTC date created and last seen | "Delete my data"; **180 days** unseen (`SUBSCRIPTION_TTL_DAYS`) |
+| `devices3` | `SHA-256` of the random device id (to address the phone) and of the device credential (to prove updates and "delete my data"), the real push token and platform (Apple/Google need it; the token is emptied once Apple or Google report it dead, and comes back when the app registers again), the push language, the UTC date created and last seen | "Delete my data"; **180 days** unseen (`SUBSCRIPTION_TTL_DAYS`) |
 | `waiting_cards` | The card's `route_id` while it waits, two locked contact boxes (`box_1`, `box_2`), and a hash of each scanner's pickup secret | Each box when the phone it is for confirms; the whole row when both have; **180 days** |
 | `burned_cards` | `SHA-256` of the `route_id` of a used card, so a third scan is refused. Nothing about who | **180 days** |
-| `inboxes` | An inbox id (where messages are stored) and a hash of its secret | "Delete my data" (the phone lists its inboxes); **180 days after creation** |
-| `inbox_messages` | A 380-char locked alert under an inbox id, with a date only | The app's confirm after fetching; with its inbox; **30 days** (`MAILBOX_TTL_DAYS`) |
+| `inboxes` | `SHA-256` of the inbox id (to find it; a database copy can't be used to post into it) and a hash of its secret | "Delete my data" (the phone lists its inboxes); **180 days after creation** |
+| `inbox_messages` | A 380-char locked alert under the inbox id's hash, with a date only | The app's confirm after fetching; with its inbox; **30 days** (`MAILBOX_TTL_DAYS`) |
 | `used_campaigns3` | A campaign id, so a repeated send is refused (`409 campaign_already_used`). No device id | **30 days** |
 | `daily_stats` | Anonymous **daily counts** for reporting: a date, a metric name and a number. Kept after the cleanup | never |
 
@@ -119,7 +119,7 @@ Get-ChildItem migrations\*.sql | Sort-Object Name | ForEach-Object { psql -h loc
 uv run pytest
 ```
 
-The tests use **`aftercare_test`**, never the database in `.env` or `DATABASE_URL`, because every test empties all tables. Set `TEST_DATABASE_URL` to use another one (default `postgresql://aftercare_dev:aftercare_dev_password@localhost:5432/aftercare_test`). The run refuses to start unless the URL points at `localhost`, `127.0.0.1` or `::1`, the database name ends in `_test`, and the URL has no `?query` part. Run new migrations on `aftercare_test` too. Migration 012 drops the old tables, so apply it to every database you use before running the new code.
+The tests use **`aftercare_test`**, never the database in `.env` or `DATABASE_URL`, because every test empties all tables. Set `TEST_DATABASE_URL` to use another one (default `postgresql://aftercare_dev:aftercare_dev_password@localhost:5432/aftercare_test`). The run refuses to start unless the URL points at `localhost`, `127.0.0.1` or `::1`, the database name ends in `_test`, and the URL has no `?query` part. Run new migrations on `aftercare_test` too. Migration 012 drops the old tables and 013 hashes the stored inbox ids, so apply 012 and then 013 to every database you use before running the new code (never 012 again after 013).
 
 Dependencies are listed in `pyproject.toml` and pinned, including indirect ones, in `uv.lock`. Change a dependency with `uv add <package>` or `uv lock --upgrade-package <package>`, then commit both files.
 
@@ -184,8 +184,9 @@ Push has two modes. With `PUSH_STUB_MODE=true` pushes are only logged and nobody
    ```
 
    It drops every v1 and v2.1 table (`IF EXISTS`, so it does not matter that Scalingo may never have had 008-011), creates the v3 tables and keeps `daily_stats`. It runs in one transaction: on any error nothing changes. Running it twice is harmless. If the `published_stats` view is missing (migration 010 never ran), apply `migrations/010_published_stats.sql` the same way; it is safe to repeat.
-3. **Deploy** the code.
-4. **Alerts stop working** between this deploy and the moment both founders have installed the `/v3` app and re-scanned, because old app builds get `404` on every old path. Only the two founders use the app, so there is no side-by-side period.
+3. **Apply 013** the same way (`psql -v ON_ERROR_STOP=1 "<tunnel URL>" -f migrations/013_inbox_id_hash.sql`). It replaces each stored inbox id by its `SHA-256` in place, keeps the foreign key and indexes, and runs in one transaction. Running it twice is harmless. **Do not re-run 012 after 013**: 012 fails on the renamed column (checked on a scratch schema) and changes nothing. Run 013 directly before the deploy, back to back: the old code fails on the inbox routes once 013 has run, and the new code fails without it. There is no down-migration. If the deploy fails, fix forward or restore the backup.
+4. **Deploy** the code.
+5. **Alerts stop working** between this deploy and the moment both founders have installed the `/v3` app and re-scanned, because old app builds get `404` on every old path. Only the two founders use the app, so there is no side-by-side period.
 
 An older `.env` may still hold settings that no longer exist; unknown settings in `.env` stop startup. Delete these lines: `MAX_SUBSCRIPTIONS_PER_DAY`, `DEAD_TOKEN_GRACE_DAYS`, `NOTIFY_RATE_LIMIT_DAYS`, `NOTIFY_MAX_CAMPAIGNS`, `NOTIFY_MAX_CAMPAIGNS_PER_DAY`, `NOTIFY_MAX_CONTACTS_PER_CAMPAIGN`. On Scalingo, remove the same variables from the app's environment. Optionally add `BREAKER_MESSAGES_PER_HOUR`.
 
@@ -229,7 +230,7 @@ app/main.py              FastAPI app, logging, no access log, shutdown flush of 
 app/routes/v3.py         HTTP handlers (thin)
 app/services/            v3 flow, devices, circuit breakers, recipient hold (in memory), push (stub/APNs/FCM)
 app/cron.py              Daily cleanup of every table at its expiry
-migrations/              SQL, applied in order (001-011 are history; 012 drops the v1 and v2.1 tables and creates the v3 tables)
+migrations/              SQL, applied in order (001-011 are history; 012 drops the v1 and v2.1 tables and creates the v3 tables; 013 stores inbox ids hashed)
 docs/CRYPTO.md           What the app must do so both sides agree (keys, boxes, hashing, encryption, test vectors)
 pyproject.toml, uv.lock  Dependencies (ranges) and the exact pinned versions
 ```
