@@ -1,0 +1,110 @@
+"""Whole-database properties after a full cycle (privacy invariants 2, 3 and 5)."""
+
+import hashlib
+import logging
+
+from tests.conftest import (
+    card, card_call, create_inbox, delivery, device, fetch, inbox_of, notify_body, pair, raw_hash, sha256_hex, sql,
+    TEST_DATABASE_URL,
+)
+
+TABLES = ("devices3", "waiting_cards", "burned_cards", "inboxes", "inbox_messages", "used_campaigns3", "daily_stats")
+
+
+def entities(label):
+    """Every raw value and stored hash that names one thing: a device, an inbox or the card."""
+    c = card(label)
+    return {
+        "device alice": [device("alice")["device_id"], raw_hash(device("alice")["device_id"])],
+        "device bob": [device("bob")["device_id"], raw_hash(device("bob")["device_id"])],
+        "inbox alice": [inbox_of(f"alice:{label}")["inbox_id"]],
+        "inbox bob": [inbox_of(f"bob:{label}")["inbox_id"]],
+        "card": [c["route_id"], hashlib.sha256(c["route_bytes"]).hexdigest()],
+    }
+
+
+def dump():
+    return {t: [r for r in sql(f"SELECT t::text FROM {t} t").splitlines() if r] for t in TABLES}
+
+
+def run_cycle(client):
+    p = pair(client, "cycle")
+    # alice alerts bob and bob alerts alice, one delivery per request
+    for sender, receiver in (("alice", "bob"), ("bob", "alice")):
+        r = client.post("/v3/notify", json=notify_body([
+            {"device_id": device(receiver)["device_id"], "inbox_id": inbox_of(f"{receiver}:cycle")["inbox_id"],
+             "payload": delivery("x", "y", f"from-{sender}")["payload"]}
+        ]))
+        assert r.status_code == 200
+    return p
+
+
+def test_no_row_links_two_devices_a_device_to_a_card_or_inbox_or_two_inboxes(client, sent):
+    run_cycle(client)
+    ents = entities("cycle")
+    for table, rows in dump().items():
+        for row in rows:
+            named = [name for name, values in ents.items() if any(v in row for v in values)]
+            assert len(named) <= 1, f"{table} row names {named}"
+
+
+def test_after_both_confirm_no_card_row_is_left_and_the_burn_is_a_hash(client, sent):
+    run_cycle(client)
+    d = dump()
+    assert d["waiting_cards"] == []
+    assert len(d["burned_cards"]) == 1
+    assert card("cycle")["route_id"] not in d["burned_cards"][0]
+    assert len(d["devices3"]) == 2 and len(d["inboxes"]) == 2 and len(d["inbox_messages"]) == 2
+
+
+def test_nothing_in_the_database_holds_a_secret_in_the_clear(client, sent):
+    run_cycle(client)
+    secrets = [device(n)["device_credential"] for n in ("alice", "bob")]
+    secrets += [inbox_of(f"{n}:cycle")["inbox_secret"] for n in ("alice", "bob")]
+    everything = " ".join(" ".join(rows) for rows in dump().values())
+    for s in secrets:
+        assert s not in everything
+
+
+def test_the_schema_has_no_column_that_could_link(client):
+    columns = sql(
+        "SELECT string_agg(table_name || '.' || column_name, ',' ORDER BY table_name, column_name) "
+        "FROM information_schema.columns WHERE table_schema = 'public' AND table_name <> 'daily_stats'"
+    ).split(",")
+    for name in columns:
+        table, col = name.split(".")
+        if table == "inbox_messages":
+            assert col in ("id", "inbox_id", "payload", "created_date")
+        if table == "devices3":
+            assert col in ("device_id_hash", "credential_hash", "push_token", "platform", "lang", "created_date", "last_seen")
+    # the only foreign key points from a message to its inbox
+    fks = sql(
+        "SELECT string_agg(conrelid::regclass || '->' || confrelid::regclass, ',') FROM pg_constraint "
+        "WHERE contype = 'f' AND connamespace = 'public'::regnamespace"
+    )
+    assert fks == "inbox_messages->inboxes"
+
+
+def test_logs_hold_no_id_hash_secret_token_box_or_payload(client, sent, caplog):
+    with caplog.at_level(logging.DEBUG):
+        run_cycle(client)
+        client.post("/v3/inbox", json={"inboxes": [inbox_of("alice:cycle"), inbox_of("ghost")]})
+        client.post("/v3/cards/pickup", json={"route_id": card("none")["route_id"], "pickup_secret": sha256_hex("s")})
+        client.post("/v3/notify", content=b"{", headers={"content-type": "application/json"})
+        client.request("DELETE", "/v3/devices", json={
+            "device_id": device("alice")["device_id"], "device_credential": device("alice")["device_credential"],
+            "inboxes": [inbox_of("alice:cycle")],
+        })
+    c = card("cycle")
+    needles = [c["route_id"], hashlib.sha256(c["route_bytes"]).hexdigest()]
+    for n in ("alice", "bob"):
+        needles += [
+            device(n)["device_id"], raw_hash(device(n)["device_id"]), device(n)["device_credential"],
+            device(n)["push_token"], inbox_of(f"{n}:cycle")["inbox_id"], inbox_of(f"{n}:cycle")["inbox_secret"],
+        ]
+    needles += [delivery("x", "y", "from-alice")["payload"][:40], sha256_hex("s")]
+    for record in caplog.records:
+        text = record.getMessage() + str(record.args) + str(record.exc_text)
+        for needle in needles:
+            assert needle not in text
+    assert TEST_DATABASE_URL  # keep the import used

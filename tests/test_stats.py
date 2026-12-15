@@ -2,115 +2,69 @@
 
 import json
 
-from app.cron import cleanup_expired_subscriptions
-from tests.conftest import notify, payload_for, pull_inbox, sha256_hex, subscribe, waiting
-from tests.test_club_flow import _sql
+from tests.conftest import (
+    card, create_inbox, delivery, device, fetch, inbox_of, notify_body, pair, register, scan, sql,
+)
 
 
 def _stats() -> dict:
-    rows = _sql("SELECT metric || '=' || value FROM daily_stats ORDER BY metric")
+    rows = sql("SELECT metric || '=' || value FROM daily_stats ORDER BY metric")
     return dict(line.split("=") for line in rows.splitlines() if line)
 
 
 def test_a_normal_day_is_counted(client, sent):
-    subscribe(client, device="alice", card="pink")
-    subscribe(client, device="bob", card="pink")
-    notify(client, device="alice", card="pink")
-    notes = pull_inbox(client, device="bob").json()["notifications"]
-    client.post("/inbox/confirm", json={
-        "push_id_hash": sha256_hex("push:bob"),
-        "device_credential": sha256_hex("secret:bob"),
-        "ids": [notes[0]["id"]],
-    })
-
-    counts = _stats()
-    assert counts["devices_new"] == "2"
-    assert counts["codes_joined"] == "2"
-    assert counts["pairings_completed"] == "1"
-    assert counts["notify_taps"] == "1"
-    assert counts["messages_sent"] == "1"
-    assert counts["pushes_ok"] == "1"
-    assert counts["messages_collected"] == "1"
+    p = pair(client, "pink")
+    create_inbox(client, "bob-extra")
+    client.post("/v3/notify", json=notify_body([delivery("bob", "bob:pink")]))
+    messages = fetch(client, "bob:pink", first_open_today=True, first_open_this_month=True).json()["messages"]
+    client.post("/v3/inbox/confirm", json={"inboxes": [inbox_of("bob:pink")], "ids": [messages[0]["id"]]})
+    assert _stats() == {
+        "devices_new": "2", "slots_joined": "2", "pairings_completed": "1", "notify_taps": "1",
+        "messages_sent": "1", "messages_collected": "1", "pushes_ok": "1",
+        "first_open_today": "1", "first_open_this_month": "1",
+    }
+    assert p
 
 
 def test_rescans_do_not_count_twice(client, sent):
-    subscribe(client, device="alice", card="pink")
-    subscribe(client, device="alice", card="pink")
-    subscribe(client, device="bob", card="pink")
-    subscribe(client, device="bob", card="pink")
+    c = card("again")
+    scan(client, c, "alice")
+    scan(client, c, "alice")
+    scan(client, c, "bob")
+    scan(client, c, "bob")
+    scan(client, c, "carol")
+    assert _stats() == {"slots_joined": "2", "pairings_completed": "1"}
 
-    counts = _stats()
-    assert counts["codes_joined"] == "2"
-    assert counts["pairings_completed"] == "1"
 
-
-def test_a_notify_to_nobody_is_not_a_tap(client, sent):
-    subscribe(client, device="alice", card="pink")
-    notify(client, device="alice", card="pink")
-    assert "notify_taps" not in _stats()
+def test_a_notify_to_nobody_is_counted_but_is_not_a_tap(client, sent):
+    client.post("/v3/notify", json=notify_body([delivery("ghost", "nowhere")]))
+    assert _stats() == {"deliveries_no_recipient": "1"}
 
 
 def test_delete_requests_are_counted(client, sent):
-    subscribe(client, device="alice", card="pink")
-    client.request("DELETE", "/subscribe", json={
-        "push_id_hash": sha256_hex("push:alice"),
-        "device_credential": sha256_hex("secret:alice"),
+    register(client, "alice")
+    client.request("DELETE", "/v3/devices", json={
+        "device_id": device("alice")["device_id"], "device_credential": device("alice")["device_credential"], "inboxes": [],
     })
     assert _stats()["delete_requests"] == "1"
 
 
-def test_cleanup_counts_expiry_and_takes_a_snapshot(client, sent):
-    subscribe(client, device="alice", card="pink")
-    subscribe(client, device="bob", card="pink")
-    subscribe(client, device="alice", card="green")
-    _sql("UPDATE token_subscriptions SET created_date = CURRENT_DATE - 181 "
-         f"WHERE et_hash = '{sha256_hex('card:green')}'")
-    notify(client, device="alice", card="pink")
-    _sql("UPDATE mailbox SET created_date = CURRENT_DATE - 31")
-
-    client.portal.call(cleanup_expired_subscriptions)
-    counts = _stats()
-    assert counts["subscriptions_expired"] == "1"
-    assert counts["messages_expired"] == "1"
-    assert counts["active_codes"] == "1"
-    assert counts["active_devices"] == "2"
-    assert counts["waiting_messages"] == "0"
-
-    client.portal.call(cleanup_expired_subscriptions)  # twice a day is fine
-    assert _stats()["active_codes"] == "1"
-
-
 def test_the_stats_table_holds_only_names_and_numbers(client, sent):
-    subscribe(client, device="alice", card="pink")
-    subscribe(client, device="bob", card="pink")
-    notify(client, device="alice", card="pink")
-
-    columns = _sql("SELECT column_name FROM information_schema.columns "
-                   "WHERE table_name = 'daily_stats' ORDER BY ordinal_position")
-    assert columns.split() == ["day", "metric", "value"]
-    dump = json.dumps(_sql("SELECT * FROM daily_stats"))
-    for label in ("alice", "bob", "pink"):
-        assert sha256_hex(f"push:{label}") not in dump
-        assert sha256_hex(f"card:{label}") not in dump
+    pair(client, "pink")
+    columns = sql("SELECT string_agg(column_name, ',' ORDER BY column_name) FROM information_schema.columns "
+                  "WHERE table_name = 'daily_stats'")
+    assert columns == "day,metric,value"
+    dump = json.dumps(sql("SELECT * FROM daily_stats"))
+    assert device("alice")["device_id"] not in dump and card("pink")["route_id"] not in dump
 
 
 def test_a_stats_failure_never_breaks_the_request(client, sent):
-    _sql("ALTER TABLE daily_stats RENAME TO daily_stats_off")
+    sql("ALTER TABLE daily_stats RENAME TO daily_stats_off")
     try:
-        subscribe(client, device="alice", card="pink")
-        subscribe(client, device="bob", card="pink")
-        response, _ = notify(client, device="alice", card="pink")
+        register(client, "bob")
+        create_inbox(client, "b")
+        response = client.post("/v3/notify", json=notify_body([delivery("bob", "b")]))
         assert response.status_code == 200
-        assert waiting(client, device="bob") == [payload_for("pink")]
+        assert len(fetch(client, "b").json()["messages"]) == 1
     finally:
-        _sql("ALTER TABLE daily_stats_off RENAME TO daily_stats")
-
-
-def test_deliveries_with_nobody_on_the_code_are_counted(client, sent):
-    subscribe(client, device="alice", card="lonely")
-    notify(client, device="alice", card="lonely")
-    notify(client, device="alice", card="lonely")
-
-    counts = _stats()
-    assert counts["deliveries_no_recipient"] == "2"
-    assert "notify_taps" not in counts
+        sql("ALTER TABLE daily_stats_off RENAME TO daily_stats")

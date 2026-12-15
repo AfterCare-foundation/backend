@@ -221,19 +221,6 @@ def test_job_crash_sends_type_name_only(client, alerts_on, monkeypatch):
     assert marker("alerts_sent_job_failed") == "1"
 
 
-def test_database_down_sends_once_per_process(client, alerts_on, monkeypatch, caplog):
-    class DownPool:
-        def acquire(self, *args, **kwargs):
-            raise ConnectionRefusedError("no")
-
-    with monkeypatch.context() as m, caplog.at_level(logging.DEBUG):
-        m.setattr(alerts.database, "pool", DownPool())  # undone before the app shuts down
-        client.portal.call(alerts.job_failed, "dispatch_wakeups", "ConnectionRefusedError")
-        client.portal.call(alerts.job_failed, "dispatch_wakeups", "ConnectionRefusedError")
-    assert len(FakeSMTP.sent) == 1
-    assert "dedupe unavailable: ConnectionRefusedError" in caplog.text
-
-
 # --- TLS ----------------------------------------------------------------------
 
 def test_implicit_tls_on_465(client, alerts_on):
@@ -297,3 +284,16 @@ def test_startup_state_lines(monkeypatch, caplog):
         alerts.log_startup_state()
     assert "Delivery alerts have fewer than 2 recipients" in caplog.text
     assert ONE not in caplog.text
+
+
+def test_database_down_sends_once_per_process(client, alerts_on, monkeypatch, caplog):
+    class DownPool:
+        def acquire(self, *args, **kwargs):
+            raise ConnectionRefusedError("no")
+
+    with monkeypatch.context() as m, caplog.at_level(logging.DEBUG):
+        m.setattr(alerts.database, "pool", DownPool())  # undone before the app shuts down
+        client.portal.call(alerts.job_failed, "cleanup", "ConnectionRefusedError")
+        client.portal.call(alerts.job_failed, "cleanup", "ConnectionRefusedError")
+    assert len(FakeSMTP.sent) == 1
+    assert "dedupe unavailable: ConnectionRefusedError" in caplog.text

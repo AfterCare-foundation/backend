@@ -52,31 +52,21 @@ class Settings(BaseSettings):
     fcm_service_account_file: str = "secrets/fcm_service_account.json"
     push_stub_mode: bool = True
 
-    # How long a subscription (card scan) is kept. Cleanup deletes older ones.
+    # How long a card, inbox, burned card and unseen device are kept. Cleanup deletes older ones.
     # Set from the partner look-back periods in the STI guidelines (up to 6 months
     # for chlamydia). Applies to existing rows too: expiry is created_date + this.
     subscription_ttl_days: int = 180
 
-    # A push token the provider reports as dead is erased after this many days,
-    # unless the app fixes it first. The subscription itself stays until its
-    # normal end (SUBSCRIPTION_TTL_DAYS), so the device can move back to it.
-    dead_token_grace_days: int = 30
-
-    # New connections (card scans) one device may add per UTC day.
-    max_subscriptions_per_day: int = 30
-
     # How long a notification waits in the recipient's mailbox for the app to fetch it.
     mailbox_ttl_days: int = 30
 
-    # v2 global circuit breakers (per process, per clock hour). Set well above
+    # Global circuit breakers (per process, per clock hour). Set well above
     # real peak; the founders tune them. Over the limit the route answers 503 busy.
     breaker_new_slots_per_hour: int = 1000
     breaker_notifies_per_hour: int = 500
-
-    notify_rate_limit_days: int = 30
-    notify_max_campaigns: int = 6
-    notify_max_campaigns_per_day: int = 3  # rolling 24 hours
-    notify_max_contacts_per_campaign: int = 100
+    # Stored messages per hour. With no sender limit on the server (founders' decision),
+    # this is the only brake on storage and push volume.
+    breaker_messages_per_hour: int = 1000
 
     # Delivery alert emails to the founders. ALERT_EMAILS is comma-separated and
     # parsed by parse_alert_emails (pydantic would want JSON for a list). Empty = alerts off.

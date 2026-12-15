@@ -4,7 +4,7 @@ Anonymous STI exposure notification for [AfterCare](https://after-care.eu/). Peo
 
 This repo is the **notification server** (Python / FastAPI / PostgreSQL). It is open source under [AGPL-3.0](LICENSE).
 
-**Status:** club (paper card) flow only. In development. Not production-ready.
+**Status:** v3 matching contract (`/v3`). In development. Not production-ready.
 
 Found a security problem? See [SECURITY.md](SECURITY.md).
 
@@ -14,51 +14,69 @@ Sauna wristband pairing, CAPTCHA, and anomaly detection are not in this codebase
 
 ## What the server stores
 
-| Stored                                                                                                                                                  | Not stored                                                           |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| `SHA-256` of the card token                                                                                                                             | Raw QR token                                                         |
-| `SHA-256` of the device credential                                                                                                                      | Names, email, phone, location                                        |
-| Hashed push ID + the real push token (Apple/Google need it to deliver)                                                                                  | IP addresses                                                         |
-| UTC **date** a card was scanned (`created_date`)                                                                                                        | Encounter time                                                       |
-| Per Notify tap: `campaign_id`, sender device hash and the exact time, for rate limits (30 days)                                                         | Which contacts a campaign reached                                    |
-| Each notification's encrypted bytes, filed under the **recipient device** with a date only, until the app collects it or `MAILBOX_TTL_DAYS` (30) pass   | Plaintext STI type, the card hash or the sender of a waiting message |
-| Anonymous **daily counts** for reporting (`daily_stats`: a date, a metric name and a number, e.g. `pairings_completed`), kept after the 180-day cleanup | Anything that identifies a device, card, person, STI type or place   |
+After the two people on a card have swapped contacts and confirmed, the server holds **nothing that links two people, a phone to a card, or one inbox to another**. No column in any table does (privacy invariant 2), and a test checks every row of the database after a full cycle.
 
-A subscription whose push token Apple or Google report as dead (app uninstalled, token replaced) is marked, and the **token is erased after 30 days** (`DEAD_TOKEN_GRACE_DAYS`) unless the app sends a fresh one first (`/update-push-id` or a re-scan). The subscription itself stays until its normal 180-day end, so a returning device moves back with `/update-push-id`, keeps its original date, and needs no re-join. The code stays occupied meanwhile, so nobody else can take the slot. Waiting messages do not depend on the token: they stay in the mailbox either way.
+| Table | What it holds, and why | Deleted by |
+|---|---|---|
+| `devices3` | `SHA-256` of the random device id (to address the phone) and of the device credential (to prove updates and "delete my data"), the real push token and platform (Apple/Google need it), the push language, the UTC date created and last seen | "Delete my data"; **180 days** unseen (`SUBSCRIPTION_TTL_DAYS`) |
+| `waiting_cards` | The card's `route_id` while it waits, two locked contact boxes (`box_1`, `box_2`), and a hash of each scanner's pickup secret | Each box when the phone it is for confirms; the whole row when both have; **180 days** |
+| `burned_cards` | `SHA-256` of the `route_id` of a used card, so a third scan is refused. Nothing about who | **180 days** |
+| `inboxes` | An inbox id (where messages are stored) and a hash of its secret | "Delete my data" (the phone lists its inboxes); **180 days after creation** |
+| `inbox_messages` | A 380-char locked alert under an inbox id, with a date only | The app's confirm after fetching; with its inbox; **30 days** (`MAILBOX_TTL_DAYS`) |
+| `used_campaigns3` | A campaign id, so a repeated send is refused (`409 campaign_already_used`). No device id | **30 days** |
+| `daily_stats` | Anonymous **daily counts** for reporting: a date, a metric name and a number. Kept after the cleanup | never |
 
-Subscriptions expire after **180 days** (`SUBSCRIPTION_TTL_DAYS`) and are deleted automatically. The clock starts at the first scan and a re-scan does not extend it. The value is a single setting, so it is easy to change; a change applies to existing rows too, because expiry is `created_date` plus this number.
+Not stored: the raw card token, names, email, phone numbers, location, IP addresses, the plaintext STI type, the sender of a message, any sender count, and the recipient hold (below).
 
-**Usage statistics.** Counters are bumped as things happen (new devices, codes joined, pairings completed, Notify taps, messages sent and collected, pushes ok/failed/dead, delete requests, expiries) and the daily cleanup job also records snapshots (active codes, active devices, waiting messages). **Publish only from the `published_stats` view; the raw table is for the team.** To publish, run `SELECT * FROM published_stats ORDER BY month, metric;`. The view shows only months that have ended, sums event metrics, takes the month's `MAX` for the three snapshot metrics, and leaves out any value below 5 (left out, not shown as 0). It is monthly only: publishing weeks as well would let a left-out value be recovered by subtraction (month total minus the published weeks), so weekly numbers would need a separate decision. For internal use only, the raw monthly totals: `SELECT date_trunc('month', day) AS month, metric, SUM(value) FROM daily_stats GROUP BY 1, 2 ORDER BY 1, 2;` (use `MAX(value)` for the three snapshot metrics instead of `SUM`). A failure in counting is logged and never affects a request.
+Cleanup runs daily. It never waits on a row a live request holds: that row is skipped and expires one daily run later (`FOR UPDATE SKIP LOCKED`).
 
-The infection name (gonorrhoea, syphilis, HIV, Mpox, HPV, …) is chosen in the **app** at notify time. The card is not tied to an STI. The phone should encrypt that choice; the lock-screen text is always generic and the push carries **no ciphertext** (the app fetches its messages itself): _You have a new message. Open the app to read it._
+**Usage statistics.** Counters are bumped as things happen (new devices, cards joined, pairings completed, Notify taps, messages sent and collected, pushes ok/failed/dead, delete requests, expiries) and the daily cleanup job also records snapshots (active codes, active devices, waiting messages). **Publish only from the `published_stats` view; the raw table is for the team.** To publish, run `SELECT * FROM published_stats ORDER BY month, metric;`. The view shows only months that have ended, sums event metrics, takes the month's `MAX` for the three snapshot metrics, and leaves out any value below 5 (left out, not shown as 0). It is monthly only: publishing weeks as well would let a left-out value be recovered by subtraction, so weekly numbers would need a separate decision. For internal use only, the raw monthly totals: `SELECT date_trunc('month', day) AS month, metric, SUM(value) FROM daily_stats GROUP BY 1, 2 ORDER BY 1, 2;` (use `MAX(value)` for the three snapshot metrics instead of `SUM`). A failure in counting is logged and never affects a request.
 
-Each card has its own token, so the app encrypts the STI type **once per contact**. Hashing and AES-GCM details: [docs/CRYPTO.md](docs/CRYPTO.md).
+The infection name is chosen in the **app** at notify time and encrypted on the phone. The lock-screen text is always generic and the push carries **no ciphertext** (the app fetches its messages itself): _You have a new message. Open the app to read it._ Hashing and AES-GCM details: [docs/CRYPTO.md](docs/CRYPTO.md).
 
 ---
 
 ## How a card becomes a notification
 
-1. Both people scan their half → `POST /subscribe` (same token hash on both phones).
-2. Later, one person taps Notify → `POST /notify` (must already be subscribed to that token).
-3. The sender is excluded from the recipient list.
-4. Every notification is stored **immediately** in the recipient's mailbox, and the recipient's phone is woken with a generic push (APNs/FCM). There is no scheduling.
-5. The app opens, calls `POST /inbox`, decrypts what it finds, then calls `POST /inbox/confirm` so the server deletes those messages. Fetching alone deletes nothing, so a crash cannot lose a message. Messages nobody collects are deleted after `MAILBOX_TTL_DAYS` (30).
-6. If the wake-up push fails, the message is still safe in the mailbox. The background job retries the push every 15 minutes for about a day, and never calls a token the provider reported dead. The app never retries.
+1. **Before the scan** the phone registers (`POST /v3/devices`) and creates a fresh inbox for this pairing (`POST /v3/inboxes`).
+2. **First scan:** `POST /v3/cards` stores the phone's box (its device id and inbox id, locked with a key only the two card holders can derive). Answer: `waiting`.
+3. **Second scan:** the server returns the first box, stores the second and burns the card. Answer: `paired`. The first phone fetches the second box with `POST /v3/cards/pickup`.
+4. **Each phone stores the box it received, then confirms** (`POST /v3/cards/confirm`). That deletes the box it received. The card row goes when both have confirmed.
+5. **Notify:** the sender sends `{device_id, inbox_id, payload}`. The server stores the payload under `inbox_id` and wakes `device_id`. There is no scheduling and no sender credential.
+6. The recipient opens the app, calls `POST /v3/inbox`, decrypts, then calls `POST /v3/inbox/confirm`. Fetching alone deletes nothing, so a crash cannot lose a message.
 
-### Notify rules
+**Exposure window.** From the first scan until both phones confirm, a database copy plus that card's token opens the boxes and shows who met whom. It is normally minutes; it lasts until the 180-day expiry if one person scans and the other never opens the app. This is the one place the link exists, and no swap design avoids it.
 
-- A code the sender is not subscribed to is skipped and reported in `skipped`; the other deliveries go out. A malformed request, a bad credential, too many contacts or a reused campaign id still reject the whole request. Every attempt uses the campaign id and one slot of the budget (3 per 24 hours, 6 per 30 days), even one that reaches nobody, so repeated empty attempts hit the same limits.
-- One person reached through several of the sender's codes gets **one** push, and every ciphertext lands in their mailbox; the app decrypts all and shows each STI once. The server never drops a delivery, because it cannot see the STI type.
-- A code connects at most **2 devices**, once. A third device is refused at subscribe time.
-- Response: `{"status": "ok", "pushed": n, "retrying": n, "contacts": n, "skipped": [{"et_hash": "...", "reason": "not_subscribed" | "no_recipient"}]}`. `skipped` only names the sender's own codes (`not_subscribed`: the sender is not on it; `no_recipient`: nobody else is on it yet).
+**One delivery per request.** The server accepts up to 100 deliveries per notify request, but the app sends **one**: rows written in one transaction sit together in a backup, and five messages in one request would link five inboxes as "same sender".
 
-### Notify limits (per device)
+### The recipient hold
 
-- At most **3 campaigns per rolling 24 hours** (for example one per infection in one sitting).
-- At most **6 campaigns** in a rolling **30 days**.
-- At most **100 unique card tokens** per campaign.
+A phone that would be woken more than **5 times in a rolling 24 hours** gets its further wake-ups held for **1 hour** and then sent as **one** push. The messages are stored at once either way; only the buzz waits.
 
-A _campaign_ is one tap of Notify in the app (`campaign_id`), sent in **one** request. A `campaign_id` can be used once: a second request with the same id gets `409 campaign_already_used`. If the wake-up push fails, the message is already in the mailbox and the server retries the push itself (every 15 minutes, for about a day); the response says how many contacts are `retrying`, and the app never retries. If nobody could be reached at all (no one else on the codes yet), the id and the slot are given back. The server keeps only the campaign id, the sender device and the time, never which contacts were reached.
+- It is counted **per recipient device**, in **process memory only**: no table, no log line, no metric. A restart forgets it.
+- This **bends invariant 2's wording on purpose** (a count per recipient). It is a founders' decision. Nothing is stored, so a database copy shows nothing of it.
+- On a **graceful stop** (SIGTERM on a Scalingo deploy or restart) the server sends every held push at once before exiting, bounded by the 10-second push timeouts. Only a hard crash loses held pushes; their messages still arrive when the app opens.
+- With more than one app container, each counts separately.
+- The server does not deduplicate messages (every payload has a fresh nonce). The app deduplicates when it opens them.
+- The map is capped at 10,000 phones. A full map weakens the hold; it never fails a request.
+
+### No sender limit on the server (the trade-off)
+
+Notify carries **no sender credential**, and the server keeps no sender counts. This is the founders' choice, so the server cannot know from whom a notification comes. The cost: the server has **no per-sender limit**. Its only brakes are:
+
+- the global hourly circuit breakers, including `BREAKER_MESSAGES_PER_HOUR` (stored messages per hour, default 1000), which is the only volume brake;
+- the recipient hold above;
+- the 30-day message expiry;
+- the app's own limits: at most 3 alerts per card per rolling 24 hours on the receiving side, and dropping alerts no card key opens.
+
+Anyone who learns an inbox id can store messages in it until a breaker trips. **The app's sender limit (3 campaigns per rolling 24 hours per device) must exist before release.**
+
+### Residuals
+
+- Anyone who learns a phone's `device_id` (for example by digging it out of the app) can wake that phone, up to the hold. Notify answers the same for known and unknown devices, so the server's answer does not show whether a `device_id` is registered, but the phone's buzz does.
+- A failed wake-up push is only counted, not retried. The message waits in the inbox for 30 days and the app collects it when opened.
+- Inboxes expire **180 days after creation**. An alert to an older pairing is dropped silently after that.
+- A re-scan of your own card before the partner joins replaces your stored box.
 
 ---
 
@@ -101,7 +119,7 @@ Get-ChildItem migrations\*.sql | Sort-Object Name | ForEach-Object { psql -h loc
 uv run pytest
 ```
 
-The tests use **`aftercare_test`**, never the database in `.env` or `DATABASE_URL`, because every test empties all tables. Set `TEST_DATABASE_URL` to use another one (default `postgresql://aftercare_dev:aftercare_dev_password@localhost:5432/aftercare_test`). The run refuses to start unless the URL points at `localhost`, `127.0.0.1` or `::1`, the database name ends in `_test`, and the URL has no `?query` part. Run new migrations on `aftercare_test` too.
+The tests use **`aftercare_test`**, never the database in `.env` or `DATABASE_URL`, because every test empties all tables. Set `TEST_DATABASE_URL` to use another one (default `postgresql://aftercare_dev:aftercare_dev_password@localhost:5432/aftercare_test`). The run refuses to start unless the URL points at `localhost`, `127.0.0.1` or `::1`, the database name ends in `_test`, and the URL has no `?query` part. Run new migrations on `aftercare_test` too. Migration 012 drops the old tables, so apply it to every database you use before running the new code.
 
 Dependencies are listed in `pyproject.toml` and pinned, including indirect ones, in `uv.lock`. Change a dependency with `uv add <package>` or `uv lock --upgrade-package <package>`, then commit both files.
 
@@ -116,18 +134,13 @@ See `.env.example`. Important flags:
 | Variable                                                           | Meaning                                                                                                                                                                                                                              |
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `ENVIRONMENT`                                                      | Required, no default: `development` or `production`; anything else stops startup. `development` serves `/docs` and `/openapi.json`. `production` serves neither and refuses to start without real push settings (below).             |
-| `PUSH_STUB_MODE`                                                   | `true` logs pushes instead of calling Apple/Google. Messages still go to the mailbox. Must be `false` when `ENVIRONMENT=production`.                                                                                                 |
+| `PUSH_STUB_MODE`                                                   | `true` logs pushes instead of calling Apple/Google. Messages still go to the inbox. Must be `false` when `ENVIRONMENT=production`.                                                                                                 |
 | `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_BUNDLE_ID`, `APNS_PRODUCTION` | Apple push settings. `APNS_PRODUCTION=true` for TestFlight and App Store builds; required, with the key ID and team ID, when `ENVIRONMENT=production`.                                                                               |
 | `APNS_KEY` / `APNS_KEY_FILE`                                       | The `.p8` key: its text in `APNS_KEY` (for hosts without secret files), or a file path. Never commit it.                                                                                                                             |
-| `MAILBOX_TTL_DAYS`                                                 | Days a notification waits for the app to fetch it (default 30).                                                                                                                                                                      |
-| `BREAKER_NEW_SLOTS_PER_HOUR`, `BREAKER_NOTIFIES_PER_HOUR`          | v2 circuit breakers: most new cards and most accepted notifies per clock hour, per process (defaults 1000 and 500). Over the limit the route answers `503 busy`. Set well above real peak; the founders tune them. |
-| `RUN_BACKGROUND_JOBS`                                              | Wake-up retries (every 15 minutes) and the daily cleanup in this process. v2 wake-ups that fail are retried from memory for about a day (a restart drops the pending retries; the message stays in the mailbox). Cleanup deletes expired subscriptions, v2 slots and burned routes (`SUBSCRIPTION_TTL_DAYS`, 180 days), unfetched v1 and v2 mailbox messages (`MAILBOX_TTL_DAYS`, 30 days) and used campaigns (after the 30-day send window), and erases long-dead push tokens. Cleanup never waits on a row a live request holds: that row is skipped and expires one daily run later. |
-| `SUBSCRIPTION_TTL_DAYS`                                            | Days a card scan is kept (default 180).                                                                                                                                                                                              |
-| `MAX_SUBSCRIPTIONS_PER_DAY`                                        | New connections one device may add per UTC day (default 30).                                                                                                                                                                         |
-| `DEAD_TOKEN_GRACE_DAYS`                                            | Days a dead push token is kept before it is erased (default 30). The subscription stays until `SUBSCRIPTION_TTL_DAYS`.                                                                                                               |
-| `NOTIFY_MAX_CAMPAIGNS_PER_DAY`                                     | Campaigns per rolling 24 hours (default 3).                                                                                                                                                                                          |
-| `NOTIFY_MAX_CAMPAIGNS`, `NOTIFY_RATE_LIMIT_DAYS`                   | Campaigns per rolling window (default 6 per 30 days).                                                                                                                                                                                |
-| `NOTIFY_MAX_CONTACTS_PER_CAMPAIGN`                                 | Contacts per Notify tap (default 100).                                                                                                                                                                                               |
+| `MAILBOX_TTL_DAYS`                                                 | Days an alert waits in an inbox for the app to fetch it, and a used campaign id is kept (default 30).                                                                                                                                |
+| `BREAKER_NEW_SLOTS_PER_HOUR`, `BREAKER_NOTIFIES_PER_HOUR`, `BREAKER_MESSAGES_PER_HOUR` | Circuit breakers per clock hour, per process: most new devices, inboxes and cards, most accepted notifies, and most stored messages (defaults 1000, 500 and 1000). Over the limit the route answers `503 busy`. `BREAKER_MESSAGES_PER_HOUR` is the server's only volume brake, since there is no sender limit. Set well above real peak; the founders tune them. |
+| `RUN_BACKGROUND_JOBS`                                              | The daily cleanup and the recipient hold in this process. With `false` no wake-up is ever held. Cleanup deletes expired devices, cards, burned cards and inboxes (`SUBSCRIPTION_TTL_DAYS`, 180 days), unfetched messages and used campaigns (`MAILBOX_TTL_DAYS`, 30 days). It never waits on a row a live request holds: that row is skipped and expires one daily run later. |
+| `SUBSCRIPTION_TTL_DAYS`                                            | Days a card, inbox, burned card or unseen device is kept (default 180).                                                                                                                                                              |
 | `ALERT_EMAILS`, `ALERT_FROM`, `SMTP_*`, `ALERT_FAILURE_RATE`, `ALERT_MIN_PUSHES` | Email alerts to the founders when delivery fails; off while `ALERT_EMAILS` is empty. See [Delivery alerts](#delivery-alerts). |
 
 With `ENVIRONMENT=production` the server refuses to start unless `PUSH_STUB_MODE=false`, `APNS_PRODUCTION=true`, `APNS_KEY_ID` and `APNS_TEAM_ID` are set, and an APNs key is given (`APNS_KEY`, or a file at `APNS_KEY_FILE`). The error names the settings, never their values.
@@ -157,13 +170,26 @@ Mail is always encrypted: port 465 uses implicit TLS; any other port must offer 
 
 ### Test instance on Scalingo
 
-Procfile and `.python-version` are all it needs. Set `ENVIRONMENT=development`, `RUN_BACKGROUND_JOBS=true` and `WEB_CONCURRENCY=1` (one process is enough for a test instance), add the PostgreSQL add-on, and apply every file in `migrations/` in order. `/docs` is open in this mode, so use it for test data only.
+Procfile and `.python-version` are all it needs. Set `ENVIRONMENT=development`, `RUN_BACKGROUND_JOBS=true` and `WEB_CONCURRENCY=1` (one process is enough for a test instance), and add the PostgreSQL add-on. `/docs` is open in this mode, so use it for test data only.
 
-Push has two modes. With `PUSH_STUB_MODE=true` pushes are only logged and nobody's phone buzzes; messages still land in the mailbox, so an app can already fetch them. For real iOS push (TestFlight builds) set `PUSH_STUB_MODE=false`, `APNS_PRODUCTION=true`, `APNS_BUNDLE_ID`, `APNS_KEY_ID`, `APNS_TEAM_ID` and `APNS_KEY` (the `.p8` text; keep the file itself out of every repo). A failed push is logged as `APNs push failed: status=… reason=…`, with Apple's reason word and never the token.
+Push has two modes. With `PUSH_STUB_MODE=true` pushes are only logged and nobody's phone buzzes; messages still land in the inbox, so an app can already fetch them. For real iOS push (TestFlight builds) set `PUSH_STUB_MODE=false`, `APNS_PRODUCTION=true`, `APNS_BUNDLE_ID`, `APNS_KEY_ID`, `APNS_TEAM_ID` and `APNS_KEY` (the `.p8` text; keep the file itself out of every repo). A failed push is logged as `APNs push failed: status=… reason=…`, with Apple's reason word and never the token.
 
-Order matters when a migration and the code depend on each other. Migration 004 creates the mailbox and drops the old retry queue, so run it right before deploying the code that uses it. Migration 008 (v2.1 routing tables) is additive: it only creates new tables and may run before the code that uses them. Migration 010 (`published_stats` view) only creates a view the code doesn't use, so it can be applied to Scalingo at any time, before or after the code. Migration 011 (`slots.key_box`) is additive but must run **before** the code: without the column, v2 join and inbox answer 500.
+**Moving a Scalingo database to v3 (one step, in this order):**
 
-Production must use **HTTPS**. The device credential is sent on each mutating request; it is a bearer secret.
+1. **Back up** the PostgreSQL add-on (Scalingo dashboard, or the Scalingo CLI's `backups-create`). Migration 012 drops tables and cannot be undone.
+2. **Apply 012.** Open a database tunnel (`scalingo --app <app> db-tunnel SCALINGO_POSTGRESQL_URL`), then run this against the tunnel URL (the same line works in PowerShell and zsh; keep the quotes):
+
+   ```
+   psql -v ON_ERROR_STOP=1 "<tunnel URL>" -f migrations/012_matching.sql
+   ```
+
+   It drops every v1 and v2.1 table (`IF EXISTS`, so it does not matter that Scalingo may never have had 008-011), creates the v3 tables and keeps `daily_stats`. It runs in one transaction: on any error nothing changes. Running it twice is harmless. If the `published_stats` view is missing (migration 010 never ran), apply `migrations/010_published_stats.sql` the same way; it is safe to repeat.
+3. **Deploy** the code.
+4. **Alerts stop working** between this deploy and the moment both founders have installed the `/v3` app and re-scanned, because old app builds get `404` on every old path. Only the two founders use the app, so there is no side-by-side period.
+
+An older `.env` may still hold settings that no longer exist; unknown settings in `.env` stop startup. Delete these lines: `MAX_SUBSCRIPTIONS_PER_DAY`, `DEAD_TOKEN_GRACE_DAYS`, `NOTIFY_RATE_LIMIT_DAYS`, `NOTIFY_MAX_CAMPAIGNS`, `NOTIFY_MAX_CAMPAIGNS_PER_DAY`, `NOTIFY_MAX_CONTACTS_PER_CAMPAIGN`. On Scalingo, remove the same variables from the app's environment. Optionally add `BREAKER_MESSAGES_PER_HOUR`.
+
+Production must use **HTTPS**. The device credential is sent on registration, updates and "delete my data"; it is a bearer secret.
 
 Client IPs: the app ignores `X-Forwarded-For`, `X-Real-IP` and `Forwarded` (`strip_forwarded_client` in `app/main.py`), and uvicorn runs with `--no-access-log`. Scalingo's own router terminates the connections and sees client IPs. What it logs and how long it keeps that is a Scalingo setting and a data-processing-agreement question for the founders. It must be checked; this repo does not control it.
 
@@ -171,74 +197,40 @@ Client IPs: the app ignores `X-Forwarded-For`, `X-Real-IP` and `Forwarded` (`str
 
 ## HTTP API
 
-All hashes are **64 lowercase hex characters** (SHA-256).  
-`device_credential` is **32 random bytes** as 64 lowercase hex; stored as `SHA-256` of those bytes. Keep it in the OS keystore on the phone.
+Everything is under `/v3`. The old v1 paths (`/subscribe`, `/notify`, `/update-push-id`, `/inbox`, `/inbox/confirm`) and the v2.1 `/v2` paths are **removed**: an old app build gets a plain `404 {"detail": "Not Found"}`. Only `GET /health` lives outside `/v3`.
 
-| Method   | Path              | Purpose                                                                                                                                                                                                                           |
-| -------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET`    | `/health`         | Liveness and database: `200 {"status":"ok"}`, or `503 {"status":"unavailable"}` when the database does not answer within 2 s                                                                                                      |
-| `POST`   | `/subscribe`      | Register this device on a scanned card. A code holds at most 2 devices; a third gets `409 code_in_use`. A device can add at most 30 new codes per UTC day, then `429`                                                             |
-| `DELETE` | `/subscribe`      | Erase this device (GDPR). Its codes are also closed for good (`burned_codes`, card hash only), so nobody new can take the freed slot; the other phone can still re-scan. Closed codes are forgotten after `SUBSCRIPTION_TTL_DAYS` |
-| `POST`   | `/notify`         | Store notifications in the contacts' mailboxes and wake their phones, immediately                                                                                                                                                 |
-| `POST`   | `/inbox`          | Messages waiting for this device: `{"notifications": [{"id", "enc"}]}`, oldest first, at most 200. Deletes nothing                                                                                                                |
-| `POST`   | `/inbox/confirm`  | `{push_id_hash, device_credential, ids: [...]}`: delete the messages the app has safely stored                                                                                                                                    |
-| `POST`   | `/update-push-id` | Push token changed (reinstall / permissions): moves the device's subscriptions to the new ID, keeping their expiry. Call it before `/subscribe` after a reinstall                                                                 |
-
-`POST /notify` body (shape):
-
-```json
-{
-  "sender_push_id_hash": "<sha256 hex>",
-  "device_credential": "<64 hex>",
-  "campaign_id": "<uuid>",
-  "deliveries": [
-    {
-      "et_hash": "<sha256 hex>",
-      "encrypted_payload": "<380 Base64 chars: ciphertext for this card>"
-    },
-    {
-      "et_hash": "<sha256 hex>",
-      "encrypted_payload": "<380 Base64 chars: ciphertext for this card>"
-    }
-  ]
-}
-```
-
-Every `encrypted_payload` must be **exactly 380 standard-Base64 characters** (a padded 284-byte message: 12-byte nonce, 256 bytes of padded ciphertext, 16-byte tag), so ciphertext length never reveals which STI a message is about. Anything else gets a `422` with a fixed message. Layout and test vector: [docs/CRYPTO.md](docs/CRYPTO.md).
-
-Errors: a request that fails validation gets `422` with `{"detail": [{"loc": [...], "type": "...", "msg": "..."}]}`. The submitted values are never echoed back, and a message pydantic would build from the input reads `Invalid value`. A request body over 128 KB gets `413` with `{"detail": "body_too_large"}`. An unexpected server error gets `500` with `{"detail": "internal_error"}`.
-
-`platform` on subscribe is `ios` or `android`. `push_token` must match the platform's format: iOS is hex of even length, 64 to 200 characters; Android is letters, digits and `_ : . -`, 32 to 4096 characters. Anything else gets a 422 with a fixed message naming the field (`push_token`, or `new_push_token` on `/update-push-id`). Optional `lang` (`en` default, or `de`) on `/subscribe` and `/update-push-id` sets the language of the wake-up push text (title "AfterCare"); any other value means English. Omitting it keeps the stored language.
-
----
-
-## HTTP API v2 (not used by the app yet)
-
-All routes are under `/v2`; v1 keeps working. `route_id`, `slot_secret` and `seal_key` are 64 lowercase hex characters; `sealed_push`, `key_box` and `payload` are exactly 380 Base64 characters. Bodies refuse unknown fields, and `route_id` is unique within every card list. Keys, sealing and test vectors: [docs/CRYPTO.md](docs/CRYPTO.md) section 4. The server accepts up to 100 cards per request on `reseal`, `forget` and `keys/confirm`, but the phone should send **one card per request** (cards written in one transaction sit together in a backup).
+All ids and secrets are **64 lowercase hex characters** (32 random bytes). Every box and payload is **exactly 380 standard-Base64 characters** (a padded 284-byte message), so length never reveals what a value is. Bodies refuse unknown fields; lists must hold unique ids. Keys, box format and test vectors: [docs/CRYPTO.md](docs/CRYPTO.md) section 5.
 
 | Route | Body | Answer |
 |---|---|---|
-| `POST /v2/slots` | `{route_id, slot_secret, sealed_push, key_box, new_install?}` | `200 {"status": "ok"}` for a join or a re-scan (a re-scan replaces the stored key box); `409 code_in_use` for a full or burned card |
-| `POST /v2/slots/reseal` | `{cards: [{route_id, slot_secret, sealed_push, key_box?}]}` (1-100) | `200 {"status": "ok"}`; a `key_box` replaces the stored one (re-share), absent or `null` leaves it |
-| `POST /v2/notify` | `{campaign_id, deliveries: [{route_id, slot_secret, seal_key, payload}]}` (1-100) | `200 {"status", "sent", "waiting"}`; `409 campaign_already_used`; `429 send_limit` (2 per day, 4 per 30 days per slot) |
-| `POST /v2/inbox` | `{cards: [{route_id, slot_secret}], first_open_today?, first_open_this_month?}` | `200 {"notifications": [{"id", "enc"}], "cards": [{"route_id", "connected", "partner_key_box"}]}` (`partner_key_box` is the partner's key box, or `null`) |
-| `POST /v2/inbox/confirm` | `{cards, ids}` (ids 1-200) | `200 {"status": "ok", "deleted": n}` |
-| `POST /v2/keys/confirm` | `{cards}` (1-100) | `200 {"status": "ok"}`: deletes the partner's key box on each card; idempotent, no count; `403 unknown_card` changes nothing |
-| `POST /v2/forget` | `{cards}` | `200 {"status": "ok"}` |
+| `GET /health` | | `200 {"status":"ok"}`, or `503 {"status":"unavailable"}` when the database does not answer within 2 s |
+| `POST /v3/devices` | `{device_id, device_credential, push_token, platform, lang?}` | `200 {"status":"ok"}`; `403 device_mismatch`; `503 busy` for a new device while over the hourly limit |
+| `DELETE /v3/devices` | `{device_id, device_credential, inboxes: [{inbox_id, inbox_secret}]}` (0-100) | `200 {"status":"ok"}` and the device, those inboxes and their messages are gone; `403 device_mismatch` (unknown and wrong are the same); `403 unknown_inbox` deletes nothing |
+| `POST /v3/inboxes` | `{inbox_id, inbox_secret}` | `200 {"status":"ok"}` (an existing id is never changed); `503 busy` |
+| `POST /v3/cards` | `{route_id, pickup_secret, box}` | `200 {"status":"waiting"}` or `200 {"status":"paired","box":<other box or null>}`; `409 code_in_use` for a full or burned card (one identical answer); `503 busy` |
+| `POST /v3/cards/pickup` | `{route_id, pickup_secret}` | `200 {"box":<other box or null>}`; `403 unknown_card` |
+| `POST /v3/cards/confirm` | `{route_id, pickup_secret}` | `200 {"status":"ok"}` (a second confirm changes nothing); `403 unknown_card` |
+| `POST /v3/notify` | `{campaign_id, deliveries: [{device_id, inbox_id, payload}]}` (1-100) | `200 {"status":"ok"}` (the same for known and unknown inboxes and devices); `409 campaign_already_used`; `503 busy` |
+| `POST /v3/inbox` | `{inboxes: [{inbox_id, inbox_secret}], first_open_today?, first_open_this_month?}` (1-100) | `200 {"messages": [{"id", "inbox_id", "enc"}]}`, oldest first, at most 200, deletes nothing; `403 unknown_inbox` |
+| `POST /v3/inbox/confirm` | `{inboxes, ids}` (ids 1-200) | `200 {"status":"ok","deleted":n}`; `403 unknown_inbox` |
 
-Other answers: `403 unknown_card` when any card is not proven (wrong secret and unknown route look the same; nothing changes), `422` for invalid input (values are never echoed), `413 body_too_large`, `503 busy` (the global hourly limit on new cards or notifies is reached; retry later with the same body; a re-scan of an existing card is never refused). A request that fails changes nothing.
+Other answers: `422` for invalid input (`{"detail": [{"loc", "type", "msg"}]}`; submitted values are never echoed, and a message pydantic would build from the input reads `Invalid value`), `413 {"detail": "body_too_large"}` for a body over 128 KB, and `500 {"detail": "internal_error"}` for an unexpected server error. A request that fails changes nothing. `503 busy` means the global hourly limit is reached: nothing was stored, retry later with the same body.
+
+`platform` is `ios` or `android`. `push_token` must match the platform's format: iOS is hex of even length, 64 to 200 characters; Android is letters, digits and `_ : . -`, 32 to 4096 characters. Anything else gets a 422 with a fixed message. Optional `lang` (`en` default, or `de`) sets the language of the wake-up push text (title "AfterCare"); any other value means English. Omitting it keeps the stored language.
+
+Notify has **no credential**. A reused `campaign_id` is refused with `409`; the server keeps used campaign ids for 30 days, with no device id.
 
 ---
 
 ## Layout
 
 ```
-app/main.py              FastAPI app, logging, no access log
-app/routes/              HTTP handlers
-app/services/            Device proof, rate limits, notify flow, push (stub/APNs/FCM)
-app/cron.py              Wake-up retries + daily cleanup (v2 wake retries: app/services/v2_retry.py, in memory only)
-migrations/                SQL, applied in order (001 schema, 002 drops campaign_contacts, 003 dead_since, 004 mailbox, 005 device lang, 006 burned codes, 007 daily stats, 008 v2.1 routing tables, 009 v2 cleanup indexes, 010 published monthly stats view, 011 v2 key box)
-docs/CRYPTO.md           What the app must do so both sides agree (hashing, encryption)
+app/main.py              FastAPI app, logging, no access log, shutdown flush of held pushes
+app/routes/v3.py         HTTP handlers (thin)
+app/services/            v3 flow, devices, circuit breakers, recipient hold (in memory), push (stub/APNs/FCM)
+app/cron.py              Daily cleanup of every table at its expiry
+migrations/              SQL, applied in order (001-011 are history; 012 drops the v1 and v2.1 tables and creates the v3 tables)
+docs/CRYPTO.md           What the app must do so both sides agree (keys, boxes, hashing, encryption, test vectors)
 pyproject.toml, uv.lock  Dependencies (ranges) and the exact pinned versions
 ```
 

@@ -13,7 +13,6 @@ from fastapi.testclient import TestClient
 from app import cron
 from app.database import get_db
 from app.main import app
-from tests.conftest import payload_for, push_token_for, sha256_hex, subscribe
 
 SECRET = "SECRET-MARKER-aaa111"
 CAUSE_SECRET = "CAUSE-MARKER-bbb222"
@@ -111,31 +110,6 @@ def test_unmatched_route_still_404s(plain_client, caplog):
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
-def test_http_exceptions_are_unchanged(client, caplog):
-    caplog.set_level(logging.DEBUG)
-    # A card holds two devices, so the third one is refused.
-    subscribe(client, device="a", card="shared")
-    subscribe(client, device="b", card="shared")
-    body = {
-        "et_hash": sha256_hex("card:shared"),
-        "push_id_hash": sha256_hex("push:c"),
-        "push_token": push_token_for("c"),
-        "platform": "ios",
-        "device_credential": sha256_hex("secret:c"),
-    }
-    taken = client.post("/subscribe", json=body)
-    assert taken.status_code == 409
-    assert taken.json() == {"detail": "code_in_use"}
-
-    wrong = client.post(
-        "/inbox",
-        json={"push_id_hash": sha256_hex("push:a"), "device_credential": sha256_hex("secret:wrong")},
-    )
-    assert wrong.status_code == 403
-    assert wrong.json() == {"detail": "Device credential does not match"}
-    assert not [r for r in caplog.records if "Unhandled" in r.getMessage()]
-
-
 # ---- 422 ----
 
 ALMOST_CREDENTIAL = "a" * 63 + "G"  # 64 chars, one not hex
@@ -143,18 +117,6 @@ ALMOST_CREDENTIAL = "a" * 63 + "G"  # 64 chars, one not hex
 
 def _post_raw(client, path, content):
     return client.post(path, content=content, headers={"content-type": "application/json"})
-
-
-def _subscribe_body(**override):
-    body = {
-        "et_hash": sha256_hex("card:x"),
-        "push_id_hash": sha256_hex("push:x"),
-        "push_token": push_token_for("x"),
-        "platform": "ios",
-        "device_credential": sha256_hex("secret:x"),
-    }
-    body.update(override)
-    return body
 
 
 def _assert_clean_422(response, forbidden):
@@ -168,94 +130,6 @@ def _assert_clean_422(response, forbidden):
         assert value not in response.text
 
 
-def test_trailing_newline_is_refused_on_hashes_and_credentials(plain_client):
-    for field in ("et_hash", "device_credential"):
-        value = _subscribe_body()[field] + "\n"
-        r = plain_client.post("/subscribe", json=_subscribe_body(**{field: value}))
-        _assert_clean_422(r, [value.strip()])
-
-
-def test_validation_errors_do_not_echo_the_input(plain_client):
-    # Almost-valid credential.
-    r = plain_client.post("/subscribe", json=_subscribe_body(device_credential=ALMOST_CREDENTIAL))
-    _assert_clean_422(r, [ALMOST_CREDENTIAL])
-    assert r.json()["detail"][0]["loc"] == ["body", "device_credential"]
-    assert r.json()["detail"][0]["type"] == "value_error"
-    assert "64 lowercase hex" in r.json()["detail"][0]["msg"]  # our fixed text survives
-
-    # Over-long string.
-    long_payload = "Z9" * 3000
-    delivery = {"et_hash": sha256_hex("card:x"), "encrypted_payload": long_payload}
-    notify_body = {
-        "sender_push_id_hash": sha256_hex("push:x"),
-        "device_credential": sha256_hex("secret:x"),
-        "campaign_id": str(uuid4()),
-        "deliveries": [delivery],
-    }
-    r = plain_client.post("/notify", json=notify_body)
-    _assert_clean_422(r, [long_payload])
-    assert r.json()["detail"][0]["type"] == "value_error"
-    assert "380 Base64 characters" in r.json()["detail"][0]["msg"]  # our fixed text survives
-
-    # Wrong type.
-    r = plain_client.post("/subscribe", json=_subscribe_body(push_token={"k": "WRONGTYPE-MARKER"}))
-    _assert_clean_422(r, ["WRONGTYPE-MARKER"])
-
-    # Malformed JSON.
-    r = _post_raw(plain_client, "/subscribe", '{"push_token": "JSON-MARKER", oops')
-    _assert_clean_422(r, ["JSON-MARKER", "oops"])
-
-    # Unknown field is rejected; its value is not echoed.
-    notify_body["deliveries"] = [
-        {"et_hash": sha256_hex("card:x"), "encrypted_payload": payload_for("x"), "scheduled_at": "SCHEDULED-MARKER"}
-    ]
-    r = plain_client.post("/notify", json=notify_body)
-    _assert_clean_422(r, ["SCHEDULED-MARKER"])
-
-
-def test_uuid_errors_do_not_quote_the_input(plain_client):
-    base = {
-        "push_id_hash": sha256_hex("push:x"),
-        "device_credential": sha256_hex("secret:x"),
-    }
-    bad_ids = "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"
-    r = plain_client.post("/inbox/confirm", json={**base, "ids": [bad_ids]})
-    _assert_clean_422(r, [bad_ids])
-    for err in r.json()["detail"]:
-        assert "found `" not in err["msg"]
-
-    notify_body = {
-        "sender_push_id_hash": base["push_id_hash"],
-        "device_credential": base["device_credential"],
-        "campaign_id": "12345678-1234-1234-1234-12345678901Q",
-        "deliveries": [{"et_hash": sha256_hex("card:x"), "encrypted_payload": payload_for("x")}],
-    }
-    r = plain_client.post("/notify", json=notify_body)
-    _assert_clean_422(r, ["901Q"])
-    assert all("found `" not in e["msg"] for e in r.json()["detail"])
-
-
-def test_list_length_messages_are_kept(plain_client):
-    # A count and a schema type are not input, so pydantic's message stays.
-    delivery = {"et_hash": sha256_hex("card:x"), "encrypted_payload": payload_for("x")}
-    notify_body = {
-        "sender_push_id_hash": sha256_hex("push:x"),
-        "device_credential": sha256_hex("secret:x"),
-        "campaign_id": str(uuid4()),
-        "deliveries": [delivery] * 101,
-    }
-    r = plain_client.post("/notify", json=notify_body)
-    _assert_clean_422(r, [])
-    too_long = [e for e in r.json()["detail"] if e["type"] == "too_long"]
-    assert too_long and "100" in too_long[0]["msg"]
-
-
-def test_validation_errors_are_not_logged_with_the_body(plain_client, caplog):
-    caplog.set_level(logging.DEBUG)
-    plain_client.post("/subscribe", json=_subscribe_body(device_credential=ALMOST_CREDENTIAL))
-    assert_no_marker_logged(caplog, [ALMOST_CREDENTIAL])
-
-
 # ---- cron ----
 
 
@@ -263,34 +137,52 @@ class StopLoop(BaseException):
     pass
 
 
-@pytest.mark.parametrize(
-    "runner, job",
-    [
-        (cron.run_dispatcher, "dispatch_wakeups"),
-        (cron.run_cleanup, "cleanup_expired_subscriptions"),
-    ],
-)
-def test_cron_failures_log_job_and_type_only(runner, job, monkeypatch, caplog):
-    caplog.set_level(logging.DEBUG)
 
-    async def failing():
-        try:
-            raise ValueError(CAUSE_SECRET)
-        except ValueError as cause:
-            raise FakeDbError(f"Key (credential_hash)=({SECRET})") from cause
 
-    async def stop_after_one_iteration(_seconds):
-        raise StopLoop
+# ---- v3 validation: fixed messages, no echo ----
 
-    monkeypatch.setattr(cron, job, failing)
-    # Swap only cron's own reference; patching asyncio.sleep would hit every caller.
-    monkeypatch.setattr(cron, "asyncio", types.SimpleNamespace(sleep=stop_after_one_iteration))
 
-    with pytest.raises(StopLoop):
-        asyncio.run(runner())
+def test_trailing_newline_is_refused_on_v3_hex_fields(plain_client):
+    from tests.conftest import device
 
-    assert_no_marker_logged(caplog)
-    lines = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert len(lines) == 1
-    assert lines[0].getMessage() == f"Job {job} failed: FakeDbError"
-    assert lines[0].exc_info is None
+    for field in ("device_id", "device_credential"):
+        value = device("x")[field] + "\n"
+        r = plain_client.post("/v3/devices", json={**device("x"), field: value})
+        _assert_clean_422(r, [value.strip()])
+
+
+def test_v3_validation_errors_do_not_echo_the_input(plain_client, caplog):
+    marker = "MARKERxyz"
+    bodies = [
+        ("/v3/devices", {"device_id": marker, "device_credential": marker, "push_token": marker, "platform": marker}),
+        ("/v3/inboxes", {"inbox_id": marker, "inbox_secret": marker}),
+        ("/v3/cards", {"route_id": marker, "pickup_secret": marker, "box": marker}),
+        ("/v3/notify", {"campaign_id": marker, "deliveries": [{"device_id": marker, "inbox_id": marker, "payload": marker}]}),
+        ("/v3/inbox/confirm", {"inboxes": [], "ids": [marker]}),
+    ]
+    with caplog.at_level(logging.DEBUG):
+        for path, body in bodies:
+            _assert_clean_422(plain_client.post(path, json=body), [marker])
+    assert marker not in caplog.text
+
+
+def test_v3_list_lengths_are_enforced(plain_client):
+    from tests.conftest import inbox_of
+
+    one = inbox_of("a")
+    many = [inbox_of(f"i{n}") for n in range(101)]
+    assert plain_client.post("/v3/inbox", json={"inboxes": many}).status_code == 422
+    assert plain_client.post("/v3/inbox/confirm", json={"inboxes": [one], "ids": ["6f9619ff-8b86-d011-b42d-00c04fc964ff"] * 201}).status_code == 422
+    assert plain_client.request("DELETE", "/v3/devices", json={
+        "device_id": "a" * 64, "device_credential": "b" * 64, "inboxes": many,
+    }).status_code == 422
+
+
+def test_cleanup_failures_log_job_and_type_only(client, monkeypatch, caplog):
+    async def boom():
+        raise RuntimeError("SECRET-MARKER-9137")
+
+    with caplog.at_level(logging.DEBUG):
+        client.portal.call(cron.run_job_once, "cleanup_expired_subscriptions", boom)
+    assert "RuntimeError" in caplog.text
+    assert "SECRET-MARKER-9137" not in caplog.text

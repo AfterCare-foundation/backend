@@ -1,57 +1,114 @@
 # app/services/devices.py
 #
-# Device-bound proof.
+# Device registration and "delete my data" (v3, docs/CRYPTO.md section 5).
 #
-# push_id_hash is a SHA-256 value — it cannot be guessed.
-# It can be leaked (logs, a copied request, a compromised phone).
-# Anyone who has only the hash could call delete/notify as that device.
+# A device is a random id per install plus a secret credential. The server
+# stores SHA-256 of both and the push address. No column links a device to an
+# inbox, a card or another device (privacy invariant 2).
 #
-# Fix: the app generates a 256-bit secret on first launch, keeps it in
-# Keychain / Keystore, and sends it on every request. We store only
-# SHA-256(secret). Possession of the secret proves it is the same install.
+# Logging rule: never log ids, hashes, secrets, boxes, payloads or tokens.
 
-from fastapi import HTTPException
 import asyncpg
+from fastapi import HTTPException
 
-from app.hashes import hash_device_credential
-from app.services import stats
+from app.hashes import hash_hex_secret
+from app.services import breakers, stats
 
 
-async def register_or_verify_device(
-    conn: asyncpg.Connection,
-    push_id_hash: str,
-    device_credential: str,
-) -> None:
-    credential_hash = hash_device_credential(device_credential)
-    existing = await conn.fetchrow(
-        "SELECT credential_hash FROM devices WHERE push_id_hash = $1",
-        push_id_hash,
-    )
-    if existing is None:
-        await conn.execute(
-            """
-            INSERT INTO devices (push_id_hash, credential_hash, created_date)
-            VALUES ($1, $2, CURRENT_DATE)
-            """,
-            push_id_hash,
-            credential_hash,
-        )
+def device_mismatch() -> HTTPException:
+    # One answer for an unknown device and a wrong credential.
+    return HTTPException(status_code=403, detail="device_mismatch")
+
+
+def unknown_inbox() -> HTTPException:
+    return HTTPException(status_code=403, detail="unknown_inbox")
+
+
+def busy() -> HTTPException:
+    return HTTPException(status_code=503, detail="busy")
+
+
+# lang is passed twice, raw: omitted means 'en' for a new device and "keep the
+# stored value" for an existing one. EXCLUDED.lang would already hold the default.
+_UPSERT = """
+INSERT INTO devices3 (device_id_hash, credential_hash, push_token, platform, lang)
+VALUES ($1, $2, $3, $4, COALESCE($5::text, 'en'))
+ON CONFLICT (device_id_hash) DO UPDATE
+    SET push_token = EXCLUDED.push_token,
+        platform = EXCLUDED.platform,
+        lang = COALESCE($5::text, devices3.lang),
+        last_seen = CURRENT_DATE
+    WHERE devices3.credential_hash = EXCLUDED.credential_hash
+RETURNING (xmax = 0) AS inserted
+"""
+
+# Used while the new-device breaker is full: only an existing device may update.
+_UPDATE_ONLY = """
+UPDATE devices3
+SET push_token = $3, platform = $4, lang = COALESCE($5::text, lang), last_seen = CURRENT_DATE
+WHERE device_id_hash = $1 AND credential_hash = $2
+RETURNING 1
+"""
+
+
+async def register_device(conn: asyncpg.Connection, body) -> None:
+    device_hash = hash_hex_secret(body.device_id)
+    args = (device_hash, hash_hex_secret(body.device_credential), body.push_token, body.platform, body.lang)
+
+    hour = breakers.new_slots.try_acquire()
+    if hour is None:
+        # Over the limit: an existing device can still update. A new device, and a
+        # wrong credential, both get the same 503 (no oracle on whether it exists).
+        if await conn.fetchval(_UPDATE_ONLY, *args) is not None:
+            return
+        if breakers.new_slots.trip():
+            await stats.bump(conn, stats.BREAKER_TRIPS)
+        raise busy()
+
+    inserted = False
+    try:
+        row = await conn.fetchrow(_UPSERT, *args)
+        if row is None:
+            raise device_mismatch()
+        inserted = row["inserted"]
+    finally:
+        if not inserted:
+            breakers.new_slots.release(hour)
+    if inserted:
         await stats.bump(conn, stats.DEVICES_NEW)
-        return
-
-    if existing["credential_hash"] != credential_hash:
-        raise HTTPException(status_code=403, detail="Device credential does not match")
 
 
-async def verify_device(
-    conn: asyncpg.Connection,
-    push_id_hash: str,
-    device_credential: str,
-) -> None:
-    credential_hash = hash_device_credential(device_credential)
-    stored = await conn.fetchval(
-        "SELECT credential_hash FROM devices WHERE push_id_hash = $1",
-        push_id_hash,
+async def delete_device(conn: asyncpg.Connection, body) -> None:
+    """Delete the device, the inboxes it proves (their messages cascade) and nothing else."""
+    async with conn.transaction():
+        found = await conn.fetchval(
+            "SELECT 1 FROM devices3 WHERE device_id_hash = $1 AND credential_hash = $2 FOR UPDATE",
+            hash_hex_secret(body.device_id),
+            hash_hex_secret(body.device_credential),
+        )
+        if found is None:
+            raise device_mismatch()
+        ids = [i.inbox_id for i in body.inboxes]
+        hashes = [hash_hex_secret(i.inbox_secret) for i in body.inboxes]
+        if ids:
+            proven = await prove_inboxes(conn, ids, hashes)
+            if proven != len(ids):
+                raise unknown_inbox()
+            await conn.execute("DELETE FROM inboxes WHERE inbox_id = ANY($1::char(64)[])", ids)
+        await conn.execute(
+            "DELETE FROM devices3 WHERE device_id_hash = $1", hash_hex_secret(body.device_id)
+        )
+    await stats.bump(conn, stats.DELETE_REQUESTS)
+
+
+async def prove_inboxes(conn: asyncpg.Connection, ids: list[str], secret_hashes: list[str]) -> int:
+    """How many of these (inbox_id, secret_hash) pairs exist. The comparison is in SQL."""
+    return await conn.fetchval(
+        """
+        SELECT count(*) FROM inboxes i
+        JOIN unnest($1::char(64)[], $2::char(64)[]) AS t(id, h)
+          ON i.inbox_id = t.id AND i.secret_hash = t.h
+        """,
+        ids,
+        secret_hashes,
     )
-    if stored is None or stored != credential_hash:
-        raise HTTPException(status_code=403, detail="Device credential does not match")
