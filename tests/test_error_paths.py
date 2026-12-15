@@ -137,3 +137,52 @@ class StopLoop(BaseException):
     pass
 
 
+
+
+# ---- v3 validation: fixed messages, no echo ----
+
+
+def test_trailing_newline_is_refused_on_v3_hex_fields(plain_client):
+    from tests.conftest import device
+
+    for field in ("device_id", "device_credential"):
+        value = device("x")[field] + "\n"
+        r = plain_client.post("/v3/devices", json={**device("x"), field: value})
+        _assert_clean_422(r, [value.strip()])
+
+
+def test_v3_validation_errors_do_not_echo_the_input(plain_client, caplog):
+    marker = "MARKERxyz"
+    bodies = [
+        ("/v3/devices", {"device_id": marker, "device_credential": marker, "push_token": marker, "platform": marker}),
+        ("/v3/inboxes", {"inbox_id": marker, "inbox_secret": marker}),
+        ("/v3/cards", {"route_id": marker, "pickup_secret": marker, "box": marker}),
+        ("/v3/notify", {"campaign_id": marker, "deliveries": [{"device_id": marker, "inbox_id": marker, "payload": marker}]}),
+        ("/v3/inbox/confirm", {"inboxes": [], "ids": [marker]}),
+    ]
+    with caplog.at_level(logging.DEBUG):
+        for path, body in bodies:
+            _assert_clean_422(plain_client.post(path, json=body), [marker])
+    assert marker not in caplog.text
+
+
+def test_v3_list_lengths_are_enforced(plain_client):
+    from tests.conftest import inbox_of
+
+    one = inbox_of("a")
+    many = [inbox_of(f"i{n}") for n in range(101)]
+    assert plain_client.post("/v3/inbox", json={"inboxes": many}).status_code == 422
+    assert plain_client.post("/v3/inbox/confirm", json={"inboxes": [one], "ids": ["6f9619ff-8b86-d011-b42d-00c04fc964ff"] * 201}).status_code == 422
+    assert plain_client.request("DELETE", "/v3/devices", json={
+        "device_id": "a" * 64, "device_credential": "b" * 64, "inboxes": many,
+    }).status_code == 422
+
+
+def test_cleanup_failures_log_job_and_type_only(client, monkeypatch, caplog):
+    async def boom():
+        raise RuntimeError("SECRET-MARKER-9137")
+
+    with caplog.at_level(logging.DEBUG):
+        client.portal.call(cron.run_job_once, "cleanup_expired_subscriptions", boom)
+    assert "RuntimeError" in caplog.text
+    assert "SECRET-MARKER-9137" not in caplog.text

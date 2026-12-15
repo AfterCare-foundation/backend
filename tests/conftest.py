@@ -7,12 +7,15 @@
 # connection if it fails.
 
 import asyncio
+import base64
+import json
 import hashlib
 import os
 from urllib.parse import unquote, urlsplit
 
 import asyncpg
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 DEFAULT_TEST_DATABASE_URL = "postgresql://aftercare_dev:aftercare_dev_password@localhost:5432/aftercare_test"
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -175,7 +178,128 @@ def sent(monkeypatch):
         calls.append({"push_token": push_token, "platform": platform, "lang": lang})
         return PUSH_OK
 
+    monkeypatch.setattr("app.services.v3_flow.send_push", fake)
     return calls
+
+
+# --- v3 helpers: real HKDF and AES-GCM, deterministic ids from labels -----------
+
+
+def hkdf(ikm: bytes, info: str, salt: bytes | None = None) -> bytes:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=info.encode()).derive(ikm)
+
+
+def raw_hash(hex_value: str) -> str:
+    """What the server stores for a 64-hex secret: SHA-256 of the 32 raw bytes."""
+    return hashlib.sha256(bytes.fromhex(hex_value)).hexdigest()
+
+
+def device(name: str, platform: str = "ios", **extra) -> dict:
+    return {
+        "device_id": sha256_hex(f"device:{name}"),
+        "device_credential": sha256_hex(f"credential:{name}"),
+        "push_token": push_token_for(name),
+        "platform": platform,
+        **extra,
+    }
+
+
+def register(client, name: str, **extra) -> dict:
+    body = device(name, **extra)
+    response = client.post("/v3/devices", json=body)
+    assert response.status_code == 200, response.text
+    return body
+
+
+def inbox_of(name: str) -> dict:
+    return {"inbox_id": sha256_hex(f"inbox:{name}"), "inbox_secret": sha256_hex(f"inbox-secret:{name}")}
+
+
+def create_inbox(client, name: str) -> dict:
+    body = inbox_of(name)
+    response = client.post("/v3/inboxes", json=body)
+    assert response.status_code == 200, response.text
+    return body
+
+
+def card(label: str) -> dict:
+    token = hashlib.sha256(f"card:{label}".encode()).digest()[:16]
+    route = hkdf(token, "aftercare/v3/route")
+    return {
+        "token": token,
+        "route_id": route.hex(),
+        "match_key": hkdf(token, "aftercare/v3/match"),
+        "msg_key": hkdf(token, "aftercare/v3/msg"),
+        "route_bytes": route,
+    }
+
+
+def pickup_secret(c: dict, who: str) -> str:
+    install = hashlib.sha256(f"install:{who}".encode()).digest()
+    return hkdf(install, "aftercare/v3/pickup", c["route_bytes"]).hex()
+
+
+def make_box(c: dict, device_id: str, inbox_id: str) -> str:
+    plaintext = json.dumps({"device_id": device_id, "inbox_id": inbox_id}, separators=(",", ":")).encode()
+    nonce = os.urandom(12)
+    return base64.b64encode(nonce + AESGCM(c["match_key"]).encrypt(nonce, plaintext.ljust(256, b"\x00"), None)).decode()
+
+
+def open_box(c: dict, box: str) -> dict:
+    raw = base64.b64decode(box)
+    return json.loads(AESGCM(c["match_key"]).decrypt(raw[:12], raw[12:], None).rstrip(b"\x00"))
+
+
+def scan(client, c: dict, who: str, box: str | None = None):
+    """POST /v3/cards for one phone. The default box is its own device and inbox."""
+    box = box or make_box(c, device(who)["device_id"], inbox_of(who)["inbox_id"])
+    return client.post("/v3/cards", json={"route_id": c["route_id"], "pickup_secret": pickup_secret(c, who), "box": box})
+
+
+def card_call(client, path: str, c: dict, who: str, secret: str | None = None):
+    return client.post(
+        f"/v3/cards/{path}",
+        json={"route_id": c["route_id"], "pickup_secret": secret or pickup_secret(c, who)},
+    )
+
+
+def pair(client, label: str, a: str = "alice", b: str = "bob", confirm: bool = True) -> dict:
+    """Two phones register, scan one card, swap boxes and (by default) both confirm."""
+    for who in (a, b):
+        register(client, who)
+        create_inbox(client, f"{who}:{label}")
+    c = card(label)
+    boxes = {w: make_box(c, device(w)["device_id"], inbox_of(f"{w}:{label}")["inbox_id"]) for w in (a, b)}
+    assert scan(client, c, a, boxes[a]).json() == {"status": "waiting"}
+    second = scan(client, c, b, boxes[b])
+    assert second.json() == {"status": "paired", "box": boxes[a]}
+    got = card_call(client, "pickup", c, a).json()
+    assert got == {"box": boxes[b]}
+    if confirm:
+        assert card_call(client, "confirm", c, a).status_code == 200
+        assert card_call(client, "confirm", c, b).status_code == 200
+    return {"card": c, "boxes": boxes, "label": label, "a": a, "b": b}
+
+
+def notify_body(deliveries: list[dict], campaign_id: str | None = None) -> dict:
+    from uuid import uuid4
+
+    return {"campaign_id": campaign_id or str(uuid4()), "deliveries": deliveries}
+
+
+def delivery(device_name: str, inbox_name: str, label: str = "msg") -> dict:
+    return {
+        "device_id": device(device_name)["device_id"],
+        "inbox_id": inbox_of(inbox_name)["inbox_id"],
+        "payload": payload_for(label),
+    }
+
+
+def fetch(client, *inbox_names: str, **extra):
+    return client.post("/v3/inbox", json={"inboxes": [inbox_of(n) for n in inbox_names], **extra})
 
 
 def post_concurrently(client, path: str, bodies: list[dict]) -> list:

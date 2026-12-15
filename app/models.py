@@ -6,8 +6,12 @@
 import base64
 import binascii
 import re
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 from app.hashes import is_sha256_hex
+from app.push_tokens import is_valid_push_token
 
 PAYLOAD_BYTES = 284  # 12-byte nonce + 256-byte padded plaintext + 16-byte GCM tag
 PAYLOAD_B64_CHARS = 380  # 284 bytes as padded standard Base64
@@ -53,3 +57,128 @@ def require_blob(field: str, v) -> str:
     except ValueError:
         raise ValueError(f"{field} must be {PAYLOAD_B64_CHARS} Base64 characters (one padded message)") from None
     return v
+
+
+# ---------------------------------------------------------------------------
+# v3 request bodies (docs/CRYPTO.md section 5). Unknown fields are refused. Every
+# id and secret is 64 lowercase hex, every box and payload 380 Base64 characters.
+# ---------------------------------------------------------------------------
+
+
+class _V3Model(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+def _hex_fields(*names):
+    def check(cls, v, info):
+        return require_hex64(info.field_name, v)
+
+    return field_validator(*names)(classmethod(check))
+
+
+def _require_unique(values, field: str) -> None:
+    if len(set(values)) != len(values):
+        raise ValueError(f"{field} must be unique within a request")
+
+
+class V3InboxProof(_V3Model):
+    inbox_id: str
+    inbox_secret: str
+    _hex = _hex_fields("inbox_id", "inbox_secret")
+
+
+class V3DeviceRequest(_V3Model):
+    device_id: str
+    device_credential: str
+    push_token: str
+    platform: str
+    lang: str | None = None
+    _hex = _hex_fields("device_id", "device_credential")
+
+    @field_validator("lang", mode="before")
+    @classmethod
+    def validate_lang(cls, v):
+        return normalize_lang(v)
+
+    @field_validator("platform")
+    @classmethod
+    def validate_platform(cls, v):
+        if v not in ("ios", "android"):
+            raise ValueError("platform must be 'ios' or 'android'")
+        return v
+
+    # Runs only if every field passed, so a bad platform gives one error, not two.
+    @model_validator(mode="after")
+    def validate_push_token(self):
+        if not is_valid_push_token(self.platform, self.push_token):
+            raise ValueError("push_token does not match the platform's format")
+        return self
+
+
+class V3DeleteDeviceRequest(_V3Model):
+    device_id: str
+    device_credential: str
+    inboxes: list[V3InboxProof] = Field(max_length=100)
+    _hex = _hex_fields("device_id", "device_credential")
+
+    @model_validator(mode="after")
+    def validate_unique(self):
+        _require_unique([i.inbox_id for i in self.inboxes], "inbox_id")
+        return self
+
+
+class V3CreateInboxRequest(V3InboxProof):
+    pass
+
+
+class V3CardProof(_V3Model):
+    route_id: str
+    pickup_secret: str
+    _hex = _hex_fields("route_id", "pickup_secret")
+
+
+class V3JoinCardRequest(V3CardProof):
+    box: str
+
+    @field_validator("box")
+    @classmethod
+    def validate_box(cls, v):
+        return require_blob("box", v)
+
+
+class V3Delivery(_V3Model):
+    device_id: str
+    inbox_id: str
+    payload: str
+    _hex = _hex_fields("device_id", "inbox_id")
+
+    @field_validator("payload")
+    @classmethod
+    def validate_payload(cls, v):
+        return require_blob("payload", v)
+
+
+class V3NotifyRequest(_V3Model):
+    campaign_id: UUID
+    deliveries: list[V3Delivery] = Field(min_length=1, max_length=100)
+
+
+class V3InboxRequest(_V3Model):
+    inboxes: list[V3InboxProof] = Field(min_length=1, max_length=100)
+    first_open_today: StrictBool = False
+    first_open_this_month: StrictBool = False
+
+    @model_validator(mode="after")
+    def validate_unique(self):
+        _require_unique([i.inbox_id for i in self.inboxes], "inbox_id")
+        return self
+
+
+class V3InboxConfirmRequest(_V3Model):
+    inboxes: list[V3InboxProof] = Field(min_length=1, max_length=100)
+    ids: list[UUID] = Field(min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def validate_unique(self):
+        _require_unique([i.inbox_id for i in self.inboxes], "inbox_id")
+        return self

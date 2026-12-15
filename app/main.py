@@ -14,6 +14,7 @@ import app.database as database
 from app.config import settings
 from app.database import init_db, close_db
 from app import cron
+from app.routes import v3
 from app.services import alerts, breakers, push
 
 # Status and our own messages only. No request bodies, no client IPs.
@@ -79,6 +80,8 @@ def app_kwargs(environment: str) -> dict:
 
 
 app = FastAPI(**app_kwargs(settings.environment))
+
+app.include_router(v3.router, prefix="/v3")
 
 
 @app.middleware("http")

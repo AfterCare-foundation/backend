@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from tests.conftest import payload_for
+from tests.conftest import payload_for, sql
 
 TOKEN = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
 NONCE = bytes.fromhex("a0a1a2a3a4a5a6a7a8a9aaab")
@@ -78,3 +78,39 @@ def _bad_payloads():
 BAD = _bad_payloads()
 
 
+
+
+def _notify(client, payload):
+    from tests.conftest import inbox_of, notify_body, device
+
+    return client.post("/v3/notify", json=notify_body([
+        {"device_id": device("p")["device_id"], "inbox_id": inbox_of("a")["inbox_id"], "payload": payload}
+    ]))
+
+
+def test_notify_accepts_the_vector_payload(client, sent):
+    from tests.conftest import create_inbox, fetch
+
+    create_inbox(client, "a")
+    assert _notify(client, VECTOR_PAYLOAD).status_code == 200
+    assert fetch(client, "a").json()["messages"][0]["enc"] == VECTOR_PAYLOAD
+
+
+@pytest.mark.parametrize("payload", BAD.values(), ids=BAD.keys())
+def test_notify_refuses_anything_but_one_padded_message(client, sent, payload):
+    from tests.conftest import create_inbox
+
+    create_inbox(client, "a")
+    response = _notify(client, payload)
+    assert response.status_code == 422
+    assert "A" * 50 not in response.text
+    assert sql("SELECT count(*) FROM inbox_messages") == "0"
+
+
+def test_a_wrong_payload_in_one_delivery_stores_nothing_for_the_others(client, sent):
+    from tests.conftest import create_inbox, delivery, notify_body
+
+    create_inbox(client, "a")
+    bad = {**delivery("p", "a"), "payload": BAD["379 chars"]}
+    assert client.post("/v3/notify", json=notify_body([delivery("p", "a"), bad])).status_code == 422
+    assert sql("SELECT count(*) FROM inbox_messages") == "0"

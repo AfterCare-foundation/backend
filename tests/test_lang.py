@@ -41,3 +41,16 @@ def test_apns_payload_has_title_and_the_right_text(monkeypatch, caplog):
 
     assert seen[0]["aps"]["alert"] == {"title": "AfterCare", "body": DE}
     assert seen[1]["aps"]["alert"] == {"title": "AfterCare", "body": EN}
+
+
+def test_notify_pushes_use_the_recipients_language(client, sent):
+    from tests.conftest import create_inbox, delivery, notify_body, register
+
+    register(client, "alice")
+    register(client, "bob", lang="de")
+    create_inbox(client, "a")
+    create_inbox(client, "b")
+    client.post("/v3/notify", json=notify_body([delivery("alice", "a"), delivery("bob", "b")]))
+    assert {c["push_token"]: c["lang"] for c in sent} == {
+        push_token_for("alice"): "en", push_token_for("bob"): "de",
+    }

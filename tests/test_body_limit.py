@@ -10,10 +10,91 @@ import logging
 
 from app.body_limit import MAX_REQUEST_BODY, LimitRequestBody
 from app.main import CatchUnexpectedErrors, app
+from tests.conftest import create_inbox, delivery, inbox_of, notify_body, sql
 
 TOO_LARGE = {"detail": "body_too_large"}
 
 
+
+
+def inbox_body_of_size(size: int, marker: str = "") -> bytes:
+    """A /v3/inboxes JSON body of exactly `size` bytes (padding is an unknown field, so a body
+    that gets past the cap is refused with 422 and stores nothing)."""
+    fields = {**inbox_of("big"), "pad": ""}
+    base = len(json.dumps(fields, separators=(",", ":")).encode())
+    fields["pad"] = marker + "x" * (size - base - len(marker))
+    body = json.dumps(fields, separators=(",", ":")).encode()
+    assert len(body) == size
+    return body
+
+
+def stored() -> str:
+    return sql("SELECT count(*) FROM inboxes")
+
+
+def post_raw(client, body):
+    return client.post("/v3/inboxes", content=body, headers={"content-type": "application/json"})
+
+
+def test_declared_content_length_over_cap_is_refused(client):
+    body = inbox_body_of_size(MAX_REQUEST_BODY + 1)
+    request = client.build_request("POST", "/v3/inboxes", content=body,
+                                   headers={"content-type": "application/json"})
+    assert request.headers["content-length"] == str(MAX_REQUEST_BODY + 1)
+    response = client.send(request)
+    assert response.status_code == 413
+    assert response.json() == TOO_LARGE
+    assert stored() == "0"
+
+
+def chunked(client, body):
+    def chunks():
+        for i in range(0, len(body), 8192):
+            yield body[i : i + 8192]
+
+    request = client.build_request("POST", "/v3/inboxes", content=chunks(),
+                                   headers={"content-type": "application/json"})
+    # httpx sends a generator as chunked, with no content-length at all.
+    assert "content-length" not in request.headers
+    assert request.headers["transfer-encoding"] == "chunked"
+    return client.send(request)
+
+
+def test_chunked_body_without_content_length_over_cap_is_refused(client):
+    response = chunked(client, inbox_body_of_size(MAX_REQUEST_BODY + 1))
+    assert response.status_code == 413
+    assert response.json() == TOO_LARGE
+    assert stored() == "0"
+
+
+def test_body_exactly_at_cap_reaches_the_route(client):
+    # 422, not 413: the cap let it through and the unknown field was refused.
+    assert post_raw(client, inbox_body_of_size(MAX_REQUEST_BODY)).status_code == 422
+    assert chunked(client, inbox_body_of_size(MAX_REQUEST_BODY)).status_code == 422
+    assert stored() == "0"
+
+
+def test_worst_legal_notify_fits_under_the_cap(client, sent):
+    create_inbox(client, "w")
+    body = notify_body([delivery(f"d{i}", "w", f"c{i}") for i in range(100)], "12345678-1234-4234-8234-123456789abc")
+    assert len(json.dumps(body).encode()) < MAX_REQUEST_BODY
+    response = client.post("/v3/notify", json=body)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "ok"}
+
+
+def test_no_log_record_holds_the_body_on_413(client, caplog):
+    marker = "SECRETMARKER-7f3a"
+    body = inbox_body_of_size(MAX_REQUEST_BODY + 1, marker=marker)
+    with caplog.at_level(logging.DEBUG):
+        response = post_raw(client, body)
+    assert response.status_code == 413
+    assert response.json() == TOO_LARGE
+    assert stored() == "0"
+    assert marker not in caplog.text
+    assert marker not in response.text
+    for record in caplog.records:
+        assert marker not in record.getMessage()
 
 
 def test_cap_is_inside_the_error_catcher():

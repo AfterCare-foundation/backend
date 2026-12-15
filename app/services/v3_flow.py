@@ -1,0 +1,288 @@
+# app/services/v3_flow.py
+#
+# v3 matching logic (docs/CRYPTO.md section 5): the card swap, inboxes, the
+# sender-blind notify and the inbox fetch.
+#
+# Logging rule (CLAUDE.md, invariants 2 and 3): never log an id, hash, secret,
+# box, payload or token. The only lines here carry counts or error type names.
+
+import logging
+
+import asyncpg
+from fastapi import HTTPException
+
+import app.database as database
+from app.hashes import hash_hex_secret, sha256_bytes
+from app.services import breakers, stats
+from app.services.devices import busy, prove_inboxes, unknown_inbox
+from app.services.push import PUSH_DEAD_TOKEN, PUSH_OK, send_push, wake_all
+
+logger = logging.getLogger(__name__)
+
+# Same cap as every fetch before it.
+MAX_MESSAGES_PER_FETCH = 200
+
+
+def unknown_card() -> HTTPException:
+    return HTTPException(status_code=403, detail="unknown_card")
+
+
+def code_in_use() -> HTTPException:
+    # One answer for a full card, a burned card and a third scan.
+    return HTTPException(status_code=409, detail="code_in_use")
+
+
+class _Busy(Exception):
+    pass
+
+
+# --- inboxes ------------------------------------------------------------------
+
+
+async def create_inbox(conn: asyncpg.Connection, body) -> None:
+    hour = breakers.new_slots.try_acquire()
+    if hour is None:
+        if breakers.new_slots.trip():
+            await stats.bump(conn, stats.BREAKER_TRIPS)
+        raise busy()
+    inserted = False
+    try:
+        # An existing id is never changed, and the answer is the same either way.
+        inserted = (
+            await conn.fetchval(
+                "INSERT INTO inboxes (inbox_id, secret_hash) VALUES ($1, $2) "
+                "ON CONFLICT (inbox_id) DO NOTHING RETURNING 1",
+                body.inbox_id,
+                hash_hex_secret(body.inbox_secret),
+            )
+            is not None
+        )
+    finally:
+        if not inserted:
+            breakers.new_slots.release(hour)
+
+
+async def _prove(conn, inboxes) -> None:
+    ids = [i.inbox_id for i in inboxes]
+    proven = await prove_inboxes(conn, ids, [hash_hex_secret(i.inbox_secret) for i in inboxes])
+    if proven != len(ids):
+        raise unknown_inbox()
+
+
+async def fetch_inbox(conn: asyncpg.Connection, body) -> dict:
+    await _prove(conn, body.inboxes)
+    # "Oldest first" is by day, then by random id: the tables store no finer time (invariant 2).
+    rows = await conn.fetch(
+        """
+        SELECT id, inbox_id, payload FROM inbox_messages
+        WHERE inbox_id = ANY($1::char(64)[])
+        ORDER BY created_date, id
+        LIMIT $2
+        """,
+        [i.inbox_id for i in body.inboxes],
+        MAX_MESSAGES_PER_FETCH,
+    )
+    if body.first_open_today:
+        await stats.bump(conn, stats.FIRST_OPEN_TODAY)
+    if body.first_open_this_month:
+        await stats.bump(conn, stats.FIRST_OPEN_THIS_MONTH)
+    return {
+        "messages": [{"id": str(r["id"]), "inbox_id": r["inbox_id"], "enc": r["payload"]} for r in rows]
+    }
+
+
+async def confirm_messages(conn: asyncpg.Connection, body) -> dict:
+    await _prove(conn, body.inboxes)
+    # Only rows of the proven inboxes, and only the listed ids.
+    result = await conn.execute(
+        "DELETE FROM inbox_messages WHERE id = ANY($1::uuid[]) AND inbox_id = ANY($2::char(64)[])",
+        body.ids,
+        [i.inbox_id for i in body.inboxes],
+    )
+    deleted = int(result.split()[-1])
+    await stats.bump(conn, stats.MESSAGES_COLLECTED, deleted)
+    return {"status": "ok", "deleted": deleted}
+
+
+# --- the card swap -------------------------------------------------------------
+
+
+async def join_card(conn: asyncpg.Connection, body) -> dict:
+    """First scan, re-scan or second scan of a card. See the plan for the order of the checks."""
+    ph = hash_hex_secret(body.pickup_secret)
+    reserved = None  # hour of a breaker unit, kept only when a row was written
+    result = None
+    exchanged = False
+    joined = False
+    try:
+        async with conn.transaction():
+            # Two scans of one card run one after the other.
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", body.route_id)
+            row = await conn.fetchrow(
+                "SELECT box_1, box_2, pickup_hash_1, pickup_hash_2 FROM waiting_cards WHERE route_id = $1",
+                body.route_id,
+            )
+
+            if row is not None and ph in (row["pickup_hash_1"], row["pickup_hash_2"]):
+                # A re-scan by one of the two holders. created_date is left alone: it does
+                # not extend expiry.
+                if ph == row["pickup_hash_1"] and row["pickup_hash_2"] is None:
+                    await conn.execute("UPDATE waiting_cards SET box_1 = $2 WHERE route_id = $1", body.route_id, body.box)
+                    return {"status": "waiting"}
+                other = row["box_2"] if ph == row["pickup_hash_1"] else row["box_1"]
+                return {"status": "paired", "box": other}
+
+            route_hash = sha256_bytes(bytes.fromhex(body.route_id))
+            if await conn.fetchval("SELECT 1 FROM burned_cards WHERE route_id_hash = $1", route_hash):
+                raise code_in_use()
+            if row is not None and row["pickup_hash_2"] is not None:
+                raise code_in_use()
+
+            reserved = breakers.new_slots.try_acquire()
+            if reserved is None:
+                raise _Busy
+            if row is not None:
+                await conn.execute(
+                    "UPDATE waiting_cards SET box_2 = $2, pickup_hash_2 = $3 WHERE route_id = $1",
+                    body.route_id, body.box, ph,
+                )
+                await conn.execute("INSERT INTO burned_cards (route_id_hash) VALUES ($1)", route_hash)
+                exchanged = True
+                result = {"status": "paired", "box": row["box_1"]}
+            else:
+                await conn.execute(
+                    "INSERT INTO waiting_cards (route_id, box_1, pickup_hash_1) VALUES ($1, $2, $3)",
+                    body.route_id, body.box, ph,
+                )
+                joined = True
+                result = {"status": "waiting"}
+    except _Busy:
+        if breakers.new_slots.trip():
+            await stats.bump(conn, stats.BREAKER_TRIPS)
+        raise busy() from None
+    finally:
+        if reserved is not None and not (exchanged or joined):
+            breakers.new_slots.release(reserved)
+
+    if joined or exchanged:
+        await stats.bump(conn, stats.SLOTS_JOINED)
+    if exchanged:
+        await stats.bump(conn, stats.PAIRINGS_COMPLETED)
+    return result
+
+
+async def _lock_card(conn, body):
+    """The card row, locked, and which slot (1 or 2) this pickup secret holds. 403 otherwise."""
+    row = await conn.fetchrow(
+        "SELECT box_1, box_2, pickup_hash_1, pickup_hash_2 FROM waiting_cards WHERE route_id = $1 FOR UPDATE",
+        body.route_id,
+    )
+    ph = hash_hex_secret(body.pickup_secret)
+    if row is None:
+        raise unknown_card()
+    if ph == row["pickup_hash_1"]:
+        return row, 1
+    if ph == row["pickup_hash_2"]:
+        return row, 2
+    raise unknown_card()
+
+
+async def pickup_card(conn: asyncpg.Connection, body) -> dict:
+    async with conn.transaction():
+        row, k = await _lock_card(conn, body)
+    return {"box": row["box_2"] if k == 1 else row["box_1"]}
+
+
+async def confirm_card(conn: asyncpg.Connection, body) -> None:
+    """Delete the box this phone received; delete the row when both boxes are gone."""
+    async with conn.transaction():
+        row, k = await _lock_card(conn, body)
+        if k == 1 and row["pickup_hash_2"] is not None:
+            await conn.execute("UPDATE waiting_cards SET box_2 = NULL WHERE route_id = $1", body.route_id)
+        elif k == 2:
+            await conn.execute("UPDATE waiting_cards SET box_1 = NULL WHERE route_id = $1", body.route_id)
+        await conn.execute(
+            "DELETE FROM waiting_cards WHERE route_id = $1 "
+            "AND pickup_hash_2 IS NOT NULL AND box_1 IS NULL AND box_2 IS NULL",
+            body.route_id,
+        )
+
+
+# --- notify --------------------------------------------------------------------
+
+
+async def run_notify(conn: asyncpg.Connection, body) -> list[str]:
+    """Claim the campaign, store the messages. Returns the device hashes to wake.
+
+    No credential and no sender state: nothing here says who sent it (S2).
+    """
+    n = len(body.deliveries)
+    notify_hour = breakers.notifies.try_acquire()
+    if notify_hour is None:
+        if breakers.notifies.trip():
+            await stats.bump(conn, stats.BREAKER_TRIPS)
+        raise busy()
+    messages_hour = breakers.messages.try_acquire(n)
+    if messages_hour is None:
+        breakers.notifies.release(notify_hour)
+        if breakers.messages.trip():
+            await stats.bump(conn, stats.BREAKER_TRIPS)
+        raise busy()
+
+    accepted = False
+    stored = 0
+    wake: dict[str, None] = {}
+    try:
+        async with conn.transaction():
+            claimed = await conn.fetchval(
+                "INSERT INTO used_campaigns3 (campaign_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING 1",
+                body.campaign_id,
+            )
+            if claimed is None:
+                raise HTTPException(status_code=409, detail="campaign_already_used")
+            # Sorted by inbox id, so two overlapping notifies lock in the same order.
+            for d in sorted(body.deliveries, key=lambda d: d.inbox_id):
+                # FOR KEY SHARE: the inbox can't be deleted under the insert.
+                if await conn.fetchval(
+                    "SELECT 1 FROM inboxes WHERE inbox_id = $1 FOR KEY SHARE", d.inbox_id
+                ) is None:
+                    continue  # silently dropped: the answer is the same
+                await conn.execute(
+                    "INSERT INTO inbox_messages (inbox_id, payload) VALUES ($1, $2)", d.inbox_id, d.payload
+                )
+                stored += 1
+                wake[hash_hex_secret(d.device_id)] = None
+        accepted = True
+    finally:
+        if not accepted:
+            breakers.notifies.release(notify_hour)
+            breakers.messages.release(messages_hour, n)
+
+    await stats.bump(conn, stats.MESSAGES_SENT, stored)
+    await stats.bump(conn, stats.DELIVERIES_NO_RECIPIENT, n - stored)
+    if stored > 0:
+        await stats.bump(conn, stats.NOTIFY_TAPS)
+    return list(wake)
+
+
+async def wake_devices(device_hashes: list[str]) -> None:
+    """Wake each phone once, after the response is sent (so timing shows nothing).
+
+    A device that isn't registered, or whose push fails, is only counted: there
+    is no retry queue, and the message waits in the inbox either way.
+    """
+    try:
+        async with database.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT push_token, platform, lang FROM devices3 WHERE device_id_hash = ANY($1::char(64)[])",
+                device_hashes,
+            )
+            targets = [(r["push_token"], r["platform"], r["lang"]) for r in rows]
+            results = await wake_all(targets, send=send_push)
+            ok = sum(1 for r in results if r == PUSH_OK)
+            dead = sum(1 for r in results if r == PUSH_DEAD_TOKEN)
+            await stats.bump(conn, stats.PUSHES_OK, ok)
+            await stats.bump(conn, stats.PUSHES_DEAD, dead)
+            await stats.bump(conn, stats.PUSHES_FAILED, len(results) - ok - dead)
+    except Exception as exc:
+        logger.error("Wake-up failed: %s", type(exc).__name__)
