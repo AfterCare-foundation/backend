@@ -91,7 +91,7 @@ def test_delete_my_data_removes_the_device_its_inboxes_and_messages_and_nothing_
     after = {t: int(sql(f"SELECT count(*) FROM {t}")) for t in tables}
     assert after == {**before, "devices3": 1, "inboxes": 1, "inbox_messages": 1}
     assert sql("SELECT device_id_hash FROM devices3") == raw_hash(device("bob")["device_id"])
-    assert sql("SELECT inbox_id FROM inboxes") == inbox_of("b1")["inbox_id"]
+    assert sql("SELECT inbox_id_hash FROM inboxes") == raw_hash(inbox_of("b1")["inbox_id"])
     assert stats_before == "0" and sql("SELECT value FROM daily_stats WHERE metric = 'delete_requests'") == "1"
     assert fetch(client, "b1").status_code == 200
 

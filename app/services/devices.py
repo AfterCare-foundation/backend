@@ -88,27 +88,27 @@ async def delete_device(conn: asyncpg.Connection, body) -> None:
         )
         if found is None:
             raise device_mismatch()
-        ids = [i.inbox_id for i in body.inboxes]
+        id_hashes = [hash_hex_secret(i.inbox_id) for i in body.inboxes]
         hashes = [hash_hex_secret(i.inbox_secret) for i in body.inboxes]
-        if ids:
-            proven = await prove_inboxes(conn, ids, hashes)
-            if proven != len(ids):
+        if id_hashes:
+            proven = await prove_inboxes(conn, id_hashes, hashes)
+            if proven != len(id_hashes):
                 raise unknown_inbox()
-            await conn.execute("DELETE FROM inboxes WHERE inbox_id = ANY($1::char(64)[])", ids)
+            await conn.execute("DELETE FROM inboxes WHERE inbox_id_hash = ANY($1::char(64)[])", id_hashes)
         await conn.execute(
             "DELETE FROM devices3 WHERE device_id_hash = $1", hash_hex_secret(body.device_id)
         )
     await stats.bump(conn, stats.DELETE_REQUESTS)
 
 
-async def prove_inboxes(conn: asyncpg.Connection, ids: list[str], secret_hashes: list[str]) -> int:
-    """How many of these (inbox_id, secret_hash) pairs exist. The comparison is in SQL."""
+async def prove_inboxes(conn: asyncpg.Connection, id_hashes: list[str], secret_hashes: list[str]) -> int:
+    """How many of these (inbox_id_hash, secret_hash) pairs exist. The comparison is in SQL."""
     return await conn.fetchval(
         """
         SELECT count(*) FROM inboxes i
         JOIN unnest($1::char(64)[], $2::char(64)[]) AS t(id, h)
-          ON i.inbox_id = t.id AND i.secret_hash = t.h
+          ON i.inbox_id_hash = t.id AND i.secret_hash = t.h
         """,
-        ids,
+        id_hashes,
         secret_hashes,
     )

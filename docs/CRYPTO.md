@@ -127,7 +127,7 @@ The salt is the **32 raw bytes** of `route_id`, not its hex. `install_secret` is
 
 Phone-held randoms: `device_id`, `device_credential`, `inbox_id` and `inbox_secret` are each 32 random bytes sent as 64 hex. Use a new `inbox_id` and `inbox_secret` for every pairing. After "delete my data", the phone makes a new `device_id`.
 
-What the server stores: `SHA-256` of the 32 raw bytes for `device_id`, `device_credential`, `pickup_secret` and `inbox_secret`, and for `route_id` once the card is burned. It keeps `route_id` itself only while the card waits, and `inbox_id` itself because it is the address messages are stored under.
+What the server stores: `SHA-256` of the 32 raw bytes for `device_id`, `device_credential`, `pickup_secret` and `inbox_secret`, and for `route_id` once the card is burned. It keeps `route_id` itself only while the card waits, and `inbox_id` as `SHA-256` of its 32 raw bytes too: the phone sends the raw id with each request, so the server never needs to store it.
 
 ### 5.2 Box
 

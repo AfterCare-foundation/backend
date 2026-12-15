@@ -1,5 +1,7 @@
 """Inboxes: only the owner's secret reads or confirms."""
 
+from uuid import uuid4
+
 from tests.conftest import create_inbox, delivery, fetch, inbox_of, notify_body, register, sha256_hex, sql
 
 FORBIDDEN = {"detail": "unknown_inbox"}
@@ -84,3 +86,33 @@ def test_bad_lists_are_refused(client):
     assert client.post("/v3/inbox", json={"inboxes": [inbox_of("a"), inbox_of("a")]}).status_code == 422
     assert client.post("/v3/inbox", json={"inboxes": [inbox_of("a")] * 1, "first_open_today": "yes"}).status_code == 422
     assert client.post("/v3/inbox/confirm", json={"inboxes": [inbox_of("a")], "ids": []}).status_code == 422
+
+
+def test_a_stored_hash_cannot_be_used_as_an_inbox_id(client, sent):
+    create_inbox(client, "a")
+    put(client, "a", "one")
+    stolen = sql("SELECT inbox_id_hash FROM inboxes")
+    assert stolen != inbox_of("a")["inbox_id"]
+    fake = {"inbox_id": stolen, "inbox_secret": inbox_of("a")["inbox_secret"]}
+    for path, body in (("/v3/inbox", {"inboxes": [fake]}), ("/v3/inbox/confirm", {"inboxes": [fake], "ids": [str(uuid4())]})):
+        response = client.post(path, json=body)
+        assert (response.status_code, response.json()) == (403, FORBIDDEN)
+    register(client, "watcher")
+    sent.clear()
+    before = sql("SELECT count(*) FROM inbox_messages")
+    to_hash = {"device_id": delivery("watcher", "a")["device_id"], "inbox_id": stolen,
+               "payload": delivery("watcher", "a")["payload"]}
+    response = client.post("/v3/notify", json=notify_body([to_hash]))
+    assert (response.status_code, response.json()) == (200, {"status": "ok"})
+    assert sql("SELECT count(*) FROM inbox_messages") == before
+    assert sent == []
+
+
+def test_notify_to_the_real_id_stores_under_its_hash_and_the_read_returns_the_raw_id(client, sent):
+    from tests.conftest import raw_hash
+
+    create_inbox(client, "a")
+    put(client, "a", "one")
+    assert sql("SELECT inbox_id_hash FROM inbox_messages") == raw_hash(inbox_of("a")["inbox_id"])
+    messages = fetch(client, "a").json()["messages"]
+    assert [m["inbox_id"] for m in messages] == [inbox_of("a")["inbox_id"]]

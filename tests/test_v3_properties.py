@@ -4,7 +4,7 @@ import hashlib
 import logging
 
 from tests.conftest import (
-    card, card_call, create_inbox, delivery, device, fetch, inbox_of, notify_body, pair, raw_hash, sha256_hex, sql,
+    card, card_call, create_inbox, delivery, device, fetch, inbox_of, notify_body, pair, pickup_secret, raw_hash, sha256_hex, sql,
     TEST_DATABASE_URL,
 )
 
@@ -17,14 +17,16 @@ def entities(label):
     return {
         "device alice": [device("alice")["device_id"], raw_hash(device("alice")["device_id"])],
         "device bob": [device("bob")["device_id"], raw_hash(device("bob")["device_id"])],
-        "inbox alice": [inbox_of(f"alice:{label}")["inbox_id"]],
-        "inbox bob": [inbox_of(f"bob:{label}")["inbox_id"]],
+        "inbox alice": [inbox_of(f"alice:{label}")["inbox_id"], raw_hash(inbox_of(f"alice:{label}")["inbox_id"])],
+        "inbox bob": [inbox_of(f"bob:{label}")["inbox_id"], raw_hash(inbox_of(f"bob:{label}")["inbox_id"])],
         "card": [c["route_id"], hashlib.sha256(c["route_bytes"]).hexdigest()],
     }
 
 
 def dump():
-    return {t: [r for r in sql(f"SELECT t::text FROM {t} t").splitlines() if r] for t in TABLES}
+    tables = sql("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1").splitlines()
+    assert set(TABLES) <= set(tables)
+    return {t: [r for r in sql(f'SELECT t::text FROM "{t}" t').splitlines() if r] for t in tables}
 
 
 def run_cycle(client):
@@ -66,6 +68,18 @@ def test_nothing_in_the_database_holds_a_secret_in_the_clear(client, sent):
         assert s not in everything
 
 
+def test_no_column_holds_a_raw_inbox_id_device_id_or_secret(client, sent):
+    run_cycle(client)
+    raw = []
+    for n in ("alice", "bob"):
+        raw += [device(n)["device_id"], device(n)["device_credential"]]
+        raw += [inbox_of(f"{n}:cycle")["inbox_id"], inbox_of(f"{n}:cycle")["inbox_secret"]]
+        raw.append(pickup_secret(card("cycle"), n))
+    everything = " ".join(" ".join(rows) for rows in dump().values())
+    for value in raw:
+        assert value not in everything
+
+
 def test_the_schema_has_no_column_that_could_link(client):
     columns = sql(
         "SELECT string_agg(table_name || '.' || column_name, ',' ORDER BY table_name, column_name) "
@@ -74,7 +88,7 @@ def test_the_schema_has_no_column_that_could_link(client):
     for name in columns:
         table, col = name.split(".")
         if table == "inbox_messages":
-            assert col in ("id", "inbox_id", "payload", "created_date")
+            assert col in ("id", "inbox_id_hash", "payload", "created_date")
         if table == "devices3":
             assert col in ("device_id_hash", "credential_hash", "push_token", "platform", "lang", "created_date", "last_seen")
     # the only foreign key points from a message to its inbox
@@ -95,16 +109,25 @@ def test_logs_hold_no_id_hash_secret_token_box_or_payload(client, sent, caplog):
             "device_id": device("alice")["device_id"], "device_credential": device("alice")["device_credential"],
             "inboxes": [inbox_of("alice:cycle")],
         })
+    assert_no_needle_in_logs(caplog)
+    assert TEST_DATABASE_URL  # keep the import used
+
+
+def log_needles():
     c = card("cycle")
     needles = [c["route_id"], hashlib.sha256(c["route_bytes"]).hexdigest()]
     for n in ("alice", "bob"):
         needles += [
             device(n)["device_id"], raw_hash(device(n)["device_id"]), device(n)["device_credential"],
             device(n)["push_token"], inbox_of(f"{n}:cycle")["inbox_id"], inbox_of(f"{n}:cycle")["inbox_secret"],
+            raw_hash(inbox_of(f"{n}:cycle")["inbox_id"]),
         ]
-    needles += [delivery("x", "y", "from-alice")["payload"][:40], sha256_hex("s")]
+    return needles + [delivery("x", "y", "from-alice")["payload"][:40], sha256_hex("s")]
+
+
+def assert_no_needle_in_logs(caplog):
+    needles = log_needles()
     for record in caplog.records:
         text = record.getMessage() + str(record.args) + str(record.exc_text)
         for needle in needles:
             assert needle not in text
-    assert TEST_DATABASE_URL  # keep the import used

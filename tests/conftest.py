@@ -129,18 +129,27 @@ def sql(statement: str) -> str:
 
 @pytest.fixture(scope="session", autouse=True)
 def migration_012():
-    """Migration 012 (v3 matching) on the guarded test database before any test.
+    """Migrations 012 (v3 matching) and 013 (hashed inbox ids) on the guarded test database before any test.
 
-    It drops the old tables and is safe to run again, so every session re-applies it.
+    012 drops the old tables and names the old inbox_id column, so it runs only
+    while inboxes has no inbox_id_hash column. 013 is safe to run again.
     """
     from pathlib import Path
 
-    script = (Path(__file__).resolve().parent.parent / "migrations" / "012_matching.sql").read_text(encoding="utf-8")
+    folder = Path(__file__).resolve().parent.parent / "migrations"
+    s012 = (folder / "012_matching.sql").read_text(encoding="utf-8")
+    s013 = (folder / "013_inbox_id_hash.sql").read_text(encoding="utf-8")
 
     async def apply():
         conn = await asyncpg.connect(TEST_DATABASE_URL)
         try:
-            await conn.execute(script)
+            hashed = await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.inboxes') "
+                "AND attname = 'inbox_id_hash' AND attnum > 0 AND NOT attisdropped)"
+            )
+            if not hashed:
+                await conn.execute(s012)
+            await conn.execute(s013)
         finally:
             await conn.close()
 
