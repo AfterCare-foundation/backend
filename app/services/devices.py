@@ -112,3 +112,14 @@ async def prove_inboxes(conn: asyncpg.Connection, id_hashes: list[str], secret_h
         id_hashes,
         secret_hashes,
     )
+
+
+async def clear_dead_tokens(conn: asyncpg.Connection, pairs: list[tuple[str, str]]) -> None:
+    """Blank the push token of each (device_id_hash, push_token) the provider reported dead.
+
+    Compare-and-clear: a re-registration that stored a new token during the send is kept.
+    A device with an empty token is skipped by every wake-up select until it registers again.
+    """
+    if not pairs:
+        return
+    await conn.executemany("UPDATE devices3 SET push_token = '' WHERE device_id_hash = $1 AND push_token = $2", pairs)

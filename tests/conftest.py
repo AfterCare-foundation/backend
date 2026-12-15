@@ -329,3 +329,19 @@ def payload_for(label: str) -> str:
 
     seed = hashlib.sha256(f"payload:{label}".encode()).digest()
     return base64.b64encode((seed * 9)[:284]).decode()
+
+
+async def swap_token_async(name: str, new_token: str) -> None:
+    """What a re-registration does to the row, from inside a running event loop (a fake push)."""
+    conn = await asyncpg.connect(TEST_DATABASE_URL)
+    try:
+        await conn.execute(
+            "UPDATE devices3 SET push_token = $2 WHERE device_id_hash = $1",
+            raw_hash(device(name)["device_id"]), new_token,
+        )
+    finally:
+        await conn.close()
+
+
+def token_of(name: str) -> str:
+    return sql(f"SELECT push_token FROM devices3 WHERE device_id_hash = '{raw_hash(device(name)['device_id'])}'")

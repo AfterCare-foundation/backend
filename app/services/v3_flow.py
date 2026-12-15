@@ -14,7 +14,7 @@ from fastapi import HTTPException
 import app.database as database
 from app.hashes import hash_hex_secret, sha256_bytes
 from app.services import breakers, stats, wake_hold
-from app.services.devices import busy, prove_inboxes, unknown_inbox
+from app.services.devices import busy, clear_dead_tokens, prove_inboxes, unknown_inbox
 from app.services.push import PUSH_DEAD_TOKEN, PUSH_OK, send_push, wake_all
 
 logger = logging.getLogger(__name__)
@@ -279,21 +279,20 @@ async def wake_devices(device_hashes: list[str]) -> None:
         async with database.pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT device_id_hash, push_token, platform, lang FROM devices3 "
-                "WHERE device_id_hash = ANY($1::char(64)[])",
+                "WHERE device_id_hash = ANY($1::char(64)[]) AND push_token <> ''",
                 device_hashes,
             )
             # The recipient hold (in memory only): a phone over its limit is skipped here and
             # woken later with the rest of its held wake-ups. Only registered devices are counted.
-            targets = [
-                (r["push_token"], r["platform"], r["lang"])
-                for r in rows
-                if wake_hold.tracker.admit(r["device_id_hash"])
-            ]
-            results = await wake_all(targets, send=send_push)
+            admitted = [r for r in rows if wake_hold.tracker.admit(r["device_id_hash"])]
+            results = await wake_all([(r["push_token"], r["platform"], r["lang"]) for r in admitted], send=send_push)
             ok = sum(1 for r in results if r == PUSH_OK)
             dead = sum(1 for r in results if r == PUSH_DEAD_TOKEN)
             await stats.bump(conn, stats.PUSHES_OK, ok)
             await stats.bump(conn, stats.PUSHES_DEAD, dead)
             await stats.bump(conn, stats.PUSHES_FAILED, len(results) - ok - dead)
+            await clear_dead_tokens(
+                conn, [(r["device_id_hash"], r["push_token"]) for r, res in zip(admitted, results) if res == PUSH_DEAD_TOKEN]
+            )
     except Exception as exc:
         logger.error("Wake-up failed: %s", type(exc).__name__)

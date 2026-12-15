@@ -131,3 +131,30 @@ def assert_no_needle_in_logs(caplog):
         text = record.getMessage() + str(record.args) + str(record.exc_text)
         for needle in needles:
             assert needle not in text
+
+
+def test_logs_stay_clean_when_a_push_token_is_dead_on_both_paths(client, sent, caplog, monkeypatch):
+    from app.services import wake_hold
+    from app.services.push import PUSH_DEAD_TOKEN
+    from tests.conftest import push_token_for, swap_token_async
+
+    async def dead(token, platform, lang="en"):
+        await swap_token_async("bob", push_token_for("bob-new"))
+        return PUSH_DEAD_TOKEN
+
+    monkeypatch.setattr("app.services.v3_flow.send_push", dead)
+    monkeypatch.setattr("app.services.wake_hold.send_push", dead)
+    with caplog.at_level(logging.DEBUG):
+        run_cycle(client)
+        for name in ("alice", "bob"):
+            client.post("/v3/devices", json=device(name))
+        notify = {"device_id": device("bob")["device_id"], "inbox_id": inbox_of("bob:cycle")["inbox_id"],
+                  "payload": delivery("x", "y", "again")["payload"]}
+        assert client.post("/v3/notify", json=notify_body([notify])).status_code == 200
+        wake_hold.tracker._held[raw_hash(device("alice")["device_id"])] = 0.0
+        client.portal.call(wake_hold.send_held, [raw_hash(device("alice")["device_id"])])
+    assert_no_needle_in_logs(caplog)
+    extra = [push_token_for("bob-new"), push_token_for("alice")]
+    for record in caplog.records:
+        text = record.getMessage() + str(record.args) + str(record.exc_text)
+        assert not any(t in text for t in extra)

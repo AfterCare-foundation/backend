@@ -164,3 +164,63 @@ def test_a_dead_or_unknown_device_makes_no_difference_to_the_answer(client, monk
     create_inbox(client, "a")
     assert post(client, notify_body([delivery("bob", "a")])).json() == {"status": "ok"}
     assert sql("SELECT value FROM daily_stats WHERE metric = 'pushes_dead'") == "1"
+
+
+def _dead_fake(monkeypatch, calls, before=None):
+    from app.services.push import PUSH_DEAD_TOKEN
+
+    async def dead(token, platform, lang="en"):
+        calls.append(token)
+        if before is not None:
+            await before()
+        return PUSH_DEAD_TOKEN
+
+    monkeypatch.setattr("app.services.v3_flow.send_push", dead)
+
+
+def test_a_dead_token_is_cleared_and_never_called_again(client, sent, monkeypatch):
+    from tests.conftest import push_token_for, token_of
+
+    calls = []
+    register(client, "bob")
+    create_inbox(client, "a")
+    _dead_fake(monkeypatch, calls)
+    assert post(client, notify_body([delivery("bob", "a", "one")])).json() == {"status": "ok"}
+    assert token_of("bob") == ""
+    assert sql("SELECT value FROM daily_stats WHERE metric = 'pushes_dead'") == "1"
+    assert post(client, notify_body([delivery("bob", "a", "two")])).json() == {"status": "ok"}
+    assert len(calls) == 1 and stored() == "2"
+    assert sql("SELECT value FROM daily_stats WHERE metric = 'pushes_dead'") == "1"
+    # registering again restores the device
+    monkeypatch.setattr("app.services.v3_flow.send_push", sent_fake(calls))
+    register(client, "bob")
+    assert token_of("bob") == push_token_for("bob")
+    post(client, notify_body([delivery("bob", "a", "three")]))
+    assert calls[-1] == push_token_for("bob") and len(calls) == 2
+
+
+def sent_fake(calls):
+    from app.services.push import PUSH_OK
+
+    async def ok(token, platform, lang="en"):
+        calls.append(token)
+        return PUSH_OK
+
+    return ok
+
+
+def test_a_reregistration_during_the_send_keeps_the_new_token(client, sent, monkeypatch):
+    from tests.conftest import push_token_for, swap_token_async
+
+    register(client, "bob")
+    create_inbox(client, "a")
+
+    async def reregister():
+        await swap_token_async("bob", push_token_for("bob-new"))
+
+    _dead_fake(monkeypatch, [], before=reregister)
+    assert post(client, notify_body([delivery("bob", "a")])).status_code == 200
+    from tests.conftest import token_of
+
+    assert token_of("bob") == push_token_for("bob-new")
+    assert sql("SELECT value FROM daily_stats WHERE metric = 'pushes_dead'") == "1"

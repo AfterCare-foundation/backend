@@ -278,3 +278,61 @@ def test_shutdown_with_nothing_held_sends_nothing(monkeypatch, sent):
         assert sent == []
     finally:
         wipe_db()
+
+
+def _go_dead(monkeypatch, before=None, calls=None):
+    from app.services.push import PUSH_DEAD_TOKEN
+
+    async def dead(push_token, platform, lang="en"):
+        if calls is not None:
+            calls.append(push_token)
+        if before is not None:
+            await before()
+        return PUSH_DEAD_TOKEN
+
+    monkeypatch.setattr("app.services.wake_hold.send_push", dead)
+
+
+def _held_bob(client, hold, clock):
+    setup_bob(client)
+    for i in range(8):
+        buzz(client, label=f"m{i}")
+    clock.now += HOLD + 1
+    return hold.due()
+
+
+def test_a_dead_result_on_the_held_flush_clears_the_token(client, sent, hold, clock, monkeypatch):
+    from tests.conftest import token_of
+
+    due = _held_bob(client, hold, clock)
+    assert len(due) == 1
+    _go_dead(monkeypatch)
+    flush(client, due)
+    assert token_of("bob") == ""
+    assert sql("SELECT value FROM daily_stats WHERE metric = 'pushes_dead'") == "1"
+
+
+def test_a_reregistration_during_the_held_flush_keeps_the_new_token(client, sent, hold, clock, monkeypatch):
+    from tests.conftest import push_token_for, swap_token_async, token_of
+
+    due = _held_bob(client, hold, clock)
+
+    async def reregister():
+        await swap_token_async("bob", push_token_for("bob-new"))
+
+    _go_dead(monkeypatch, before=reregister)
+    flush(client, due)
+    assert token_of("bob") == push_token_for("bob-new")
+
+
+def test_a_token_cleared_while_held_gets_no_call_at_the_flush(client, sent, hold, clock, monkeypatch):
+    from tests.conftest import token_of
+
+    due = _held_bob(client, hold, clock)
+    sql(f"UPDATE devices3 SET push_token = '' WHERE device_id_hash = '{raw_hash(device('bob')['device_id'])}'")
+    calls = []
+    _go_dead(monkeypatch, calls=calls)
+    flush(client, due)
+    assert calls == [] and token_of("bob") == ""
+    assert sql("SELECT count(*) FROM inbox_messages") == "8"
+    assert sql("SELECT coalesce(max(value), 0) FROM daily_stats WHERE metric = 'pushes_dead'") == "0"
