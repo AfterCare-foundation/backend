@@ -14,7 +14,7 @@ from fastapi import HTTPException
 import app.database as database
 from app.hashes import hash_hex_secret, sha256_bytes
 from app.services import breakers, stats, wake_hold
-from app.services.devices import busy, prove_inboxes, unknown_inbox
+from app.services.devices import busy, clear_dead_tokens, prove_inboxes, unknown_inbox
 from app.services.push import PUSH_DEAD_TOKEN, PUSH_OK, send_push, wake_all
 
 logger = logging.getLogger(__name__)
@@ -50,9 +50,9 @@ async def create_inbox(conn: asyncpg.Connection, body) -> None:
         # An existing id is never changed, and the answer is the same either way.
         inserted = (
             await conn.fetchval(
-                "INSERT INTO inboxes (inbox_id, secret_hash) VALUES ($1, $2) "
-                "ON CONFLICT (inbox_id) DO NOTHING RETURNING 1",
-                body.inbox_id,
+                "INSERT INTO inboxes (inbox_id_hash, secret_hash) VALUES ($1, $2) "
+                "ON CONFLICT (inbox_id_hash) DO NOTHING RETURNING 1",
+                hash_hex_secret(body.inbox_id),
                 hash_hex_secret(body.inbox_secret),
             )
             is not None
@@ -63,23 +63,25 @@ async def create_inbox(conn: asyncpg.Connection, body) -> None:
 
 
 async def _prove(conn, inboxes) -> None:
-    ids = [i.inbox_id for i in inboxes]
-    proven = await prove_inboxes(conn, ids, [hash_hex_secret(i.inbox_secret) for i in inboxes])
-    if proven != len(ids):
+    id_hashes = [hash_hex_secret(i.inbox_id) for i in inboxes]
+    proven = await prove_inboxes(conn, id_hashes, [hash_hex_secret(i.inbox_secret) for i in inboxes])
+    if proven != len(id_hashes):
         raise unknown_inbox()
 
 
 async def fetch_inbox(conn: asyncpg.Connection, body) -> dict:
     await _prove(conn, body.inboxes)
+    # The table holds hashes only; the answer carries the id the phone sent (one-to-one: ids are unique).
+    back = {hash_hex_secret(i.inbox_id): i.inbox_id for i in body.inboxes}
     # "Oldest first" is by day, then by random id: the tables store no finer time (invariant 2).
     rows = await conn.fetch(
         """
-        SELECT id, inbox_id, payload FROM inbox_messages
-        WHERE inbox_id = ANY($1::char(64)[])
+        SELECT id, inbox_id_hash, payload FROM inbox_messages
+        WHERE inbox_id_hash = ANY($1::char(64)[])
         ORDER BY created_date, id
         LIMIT $2
         """,
-        [i.inbox_id for i in body.inboxes],
+        list(back),
         MAX_MESSAGES_PER_FETCH,
     )
     if body.first_open_today:
@@ -87,7 +89,7 @@ async def fetch_inbox(conn: asyncpg.Connection, body) -> dict:
     if body.first_open_this_month:
         await stats.bump(conn, stats.FIRST_OPEN_THIS_MONTH)
     return {
-        "messages": [{"id": str(r["id"]), "inbox_id": r["inbox_id"], "enc": r["payload"]} for r in rows]
+        "messages": [{"id": str(r["id"]), "inbox_id": back[r["inbox_id_hash"]], "enc": r["payload"]} for r in rows]
     }
 
 
@@ -95,9 +97,9 @@ async def confirm_messages(conn: asyncpg.Connection, body) -> dict:
     await _prove(conn, body.inboxes)
     # Only rows of the proven inboxes, and only the listed ids.
     result = await conn.execute(
-        "DELETE FROM inbox_messages WHERE id = ANY($1::uuid[]) AND inbox_id = ANY($2::char(64)[])",
+        "DELETE FROM inbox_messages WHERE id = ANY($1::uuid[]) AND inbox_id_hash = ANY($2::char(64)[])",
         body.ids,
-        [i.inbox_id for i in body.inboxes],
+        [hash_hex_secret(i.inbox_id) for i in body.inboxes],
     )
     deleted = int(result.split()[-1])
     await stats.bump(conn, stats.MESSAGES_COLLECTED, deleted)
@@ -240,15 +242,16 @@ async def run_notify(conn: asyncpg.Connection, body) -> list[str]:
             )
             if claimed is None:
                 raise HTTPException(status_code=409, detail="campaign_already_used")
-            # Sorted by inbox id, so two overlapping notifies lock in the same order.
-            for d in sorted(body.deliveries, key=lambda d: d.inbox_id):
+            # Sorted by inbox hash, so two overlapping notifies lock in the same order.
+            targets = sorted(((hash_hex_secret(d.inbox_id), d) for d in body.deliveries), key=lambda t: t[0])
+            for inbox_hash, d in targets:
                 # FOR KEY SHARE: the inbox can't be deleted under the insert.
                 if await conn.fetchval(
-                    "SELECT 1 FROM inboxes WHERE inbox_id = $1 FOR KEY SHARE", d.inbox_id
+                    "SELECT 1 FROM inboxes WHERE inbox_id_hash = $1 FOR KEY SHARE", inbox_hash
                 ) is None:
                     continue  # silently dropped: the answer is the same
                 await conn.execute(
-                    "INSERT INTO inbox_messages (inbox_id, payload) VALUES ($1, $2)", d.inbox_id, d.payload
+                    "INSERT INTO inbox_messages (inbox_id_hash, payload) VALUES ($1, $2)", inbox_hash, d.payload
                 )
                 stored += 1
                 wake[hash_hex_secret(d.device_id)] = None
@@ -276,21 +279,20 @@ async def wake_devices(device_hashes: list[str]) -> None:
         async with database.pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT device_id_hash, push_token, platform, lang FROM devices3 "
-                "WHERE device_id_hash = ANY($1::char(64)[])",
+                "WHERE device_id_hash = ANY($1::char(64)[]) AND push_token <> ''",
                 device_hashes,
             )
             # The recipient hold (in memory only): a phone over its limit is skipped here and
             # woken later with the rest of its held wake-ups. Only registered devices are counted.
-            targets = [
-                (r["push_token"], r["platform"], r["lang"])
-                for r in rows
-                if wake_hold.tracker.admit(r["device_id_hash"])
-            ]
-            results = await wake_all(targets, send=send_push)
+            admitted = [r for r in rows if wake_hold.tracker.admit(r["device_id_hash"])]
+            results = await wake_all([(r["push_token"], r["platform"], r["lang"]) for r in admitted], send=send_push)
             ok = sum(1 for r in results if r == PUSH_OK)
             dead = sum(1 for r in results if r == PUSH_DEAD_TOKEN)
             await stats.bump(conn, stats.PUSHES_OK, ok)
             await stats.bump(conn, stats.PUSHES_DEAD, dead)
             await stats.bump(conn, stats.PUSHES_FAILED, len(results) - ok - dead)
+            await clear_dead_tokens(
+                conn, [(r["device_id_hash"], r["push_token"]) for r, res in zip(admitted, results) if res == PUSH_DEAD_TOKEN]
+            )
     except Exception as exc:
         logger.error("Wake-up failed: %s", type(exc).__name__)

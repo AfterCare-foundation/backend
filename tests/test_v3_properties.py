@@ -4,7 +4,7 @@ import hashlib
 import logging
 
 from tests.conftest import (
-    card, card_call, create_inbox, delivery, device, fetch, inbox_of, notify_body, pair, raw_hash, sha256_hex, sql,
+    card, card_call, create_inbox, delivery, device, fetch, inbox_of, notify_body, pair, pickup_secret, raw_hash, sha256_hex, sql,
     TEST_DATABASE_URL,
 )
 
@@ -17,14 +17,16 @@ def entities(label):
     return {
         "device alice": [device("alice")["device_id"], raw_hash(device("alice")["device_id"])],
         "device bob": [device("bob")["device_id"], raw_hash(device("bob")["device_id"])],
-        "inbox alice": [inbox_of(f"alice:{label}")["inbox_id"]],
-        "inbox bob": [inbox_of(f"bob:{label}")["inbox_id"]],
+        "inbox alice": [inbox_of(f"alice:{label}")["inbox_id"], raw_hash(inbox_of(f"alice:{label}")["inbox_id"])],
+        "inbox bob": [inbox_of(f"bob:{label}")["inbox_id"], raw_hash(inbox_of(f"bob:{label}")["inbox_id"])],
         "card": [c["route_id"], hashlib.sha256(c["route_bytes"]).hexdigest()],
     }
 
 
 def dump():
-    return {t: [r for r in sql(f"SELECT t::text FROM {t} t").splitlines() if r] for t in TABLES}
+    tables = sql("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1").splitlines()
+    assert set(TABLES) <= set(tables)
+    return {t: [r for r in sql(f'SELECT t::text FROM "{t}" t').splitlines() if r] for t in tables}
 
 
 def run_cycle(client):
@@ -66,6 +68,18 @@ def test_nothing_in_the_database_holds_a_secret_in_the_clear(client, sent):
         assert s not in everything
 
 
+def test_no_column_holds_a_raw_inbox_id_device_id_or_secret(client, sent):
+    run_cycle(client)
+    raw = []
+    for n in ("alice", "bob"):
+        raw += [device(n)["device_id"], device(n)["device_credential"]]
+        raw += [inbox_of(f"{n}:cycle")["inbox_id"], inbox_of(f"{n}:cycle")["inbox_secret"]]
+        raw.append(pickup_secret(card("cycle"), n))
+    everything = " ".join(" ".join(rows) for rows in dump().values())
+    for value in raw:
+        assert value not in everything
+
+
 def test_the_schema_has_no_column_that_could_link(client):
     columns = sql(
         "SELECT string_agg(table_name || '.' || column_name, ',' ORDER BY table_name, column_name) "
@@ -74,7 +88,7 @@ def test_the_schema_has_no_column_that_could_link(client):
     for name in columns:
         table, col = name.split(".")
         if table == "inbox_messages":
-            assert col in ("id", "inbox_id", "payload", "created_date")
+            assert col in ("id", "inbox_id_hash", "payload", "created_date")
         if table == "devices3":
             assert col in ("device_id_hash", "credential_hash", "push_token", "platform", "lang", "created_date", "last_seen")
     # the only foreign key points from a message to its inbox
@@ -95,16 +109,52 @@ def test_logs_hold_no_id_hash_secret_token_box_or_payload(client, sent, caplog):
             "device_id": device("alice")["device_id"], "device_credential": device("alice")["device_credential"],
             "inboxes": [inbox_of("alice:cycle")],
         })
+    assert_no_needle_in_logs(caplog)
+    assert TEST_DATABASE_URL  # keep the import used
+
+
+def log_needles():
     c = card("cycle")
     needles = [c["route_id"], hashlib.sha256(c["route_bytes"]).hexdigest()]
     for n in ("alice", "bob"):
         needles += [
             device(n)["device_id"], raw_hash(device(n)["device_id"]), device(n)["device_credential"],
             device(n)["push_token"], inbox_of(f"{n}:cycle")["inbox_id"], inbox_of(f"{n}:cycle")["inbox_secret"],
+            raw_hash(inbox_of(f"{n}:cycle")["inbox_id"]),
         ]
-    needles += [delivery("x", "y", "from-alice")["payload"][:40], sha256_hex("s")]
+    return needles + [delivery("x", "y", "from-alice")["payload"][:40], sha256_hex("s")]
+
+
+def assert_no_needle_in_logs(caplog):
+    needles = log_needles()
     for record in caplog.records:
         text = record.getMessage() + str(record.args) + str(record.exc_text)
         for needle in needles:
             assert needle not in text
-    assert TEST_DATABASE_URL  # keep the import used
+
+
+def test_logs_stay_clean_when_a_push_token_is_dead_on_both_paths(client, sent, caplog, monkeypatch):
+    from app.services import wake_hold
+    from app.services.push import PUSH_DEAD_TOKEN
+    from tests.conftest import push_token_for, swap_token_async
+
+    async def dead(token, platform, lang="en"):
+        await swap_token_async("bob", push_token_for("bob-new"))
+        return PUSH_DEAD_TOKEN
+
+    monkeypatch.setattr("app.services.v3_flow.send_push", dead)
+    monkeypatch.setattr("app.services.wake_hold.send_push", dead)
+    with caplog.at_level(logging.DEBUG):
+        run_cycle(client)
+        for name in ("alice", "bob"):
+            client.post("/v3/devices", json=device(name))
+        notify = {"device_id": device("bob")["device_id"], "inbox_id": inbox_of("bob:cycle")["inbox_id"],
+                  "payload": delivery("x", "y", "again")["payload"]}
+        assert client.post("/v3/notify", json=notify_body([notify])).status_code == 200
+        wake_hold.tracker._held[raw_hash(device("alice")["device_id"])] = 0.0
+        client.portal.call(wake_hold.send_held, [raw_hash(device("alice")["device_id"])])
+    assert_no_needle_in_logs(caplog)
+    extra = [push_token_for("bob-new"), push_token_for("alice")]
+    for record in caplog.records:
+        text = record.getMessage() + str(record.args) + str(record.exc_text)
+        assert not any(t in text for t in extra)

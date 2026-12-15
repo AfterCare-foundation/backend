@@ -21,6 +21,7 @@ from collections import deque
 
 import app.database as database
 from app.services import stats
+from app.services.devices import clear_dead_tokens
 from app.services.push import PUSH_DEAD_TOKEN, PUSH_OK, send_push, wake_all
 
 # Founders' numbers.
@@ -126,7 +127,8 @@ async def send_held(keys: list[str]) -> None:
     try:
         async with database.pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT push_token, platform, lang FROM devices3 WHERE device_id_hash = ANY($1::char(64)[])",
+                "SELECT device_id_hash, push_token, platform, lang FROM devices3 "
+                "WHERE device_id_hash = ANY($1::char(64)[]) AND push_token <> ''",
                 keys,
             )
             results = await wake_all([(r["push_token"], r["platform"], r["lang"]) for r in rows], send=send_push)
@@ -135,6 +137,9 @@ async def send_held(keys: list[str]) -> None:
             await stats.bump(conn, stats.PUSHES_OK, ok)
             await stats.bump(conn, stats.PUSHES_DEAD, dead)
             await stats.bump(conn, stats.PUSHES_FAILED, len(results) - ok - dead)
+            await clear_dead_tokens(
+                conn, [(r["device_id_hash"], r["push_token"]) for r, res in zip(rows, results) if res == PUSH_DEAD_TOKEN]
+            )
     except BaseException:
         tracker.restore(keys)
         raise

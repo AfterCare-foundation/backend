@@ -44,7 +44,7 @@ async def cleanup_expired_subscriptions():
                 WHERE id IN (
                     SELECT id FROM inbox_messages
                     WHERE created_date < CURRENT_DATE - $1::int
-                       OR inbox_id IN (SELECT inbox_id FROM inboxes WHERE created_date < CURRENT_DATE - $2::int)
+                       OR inbox_id_hash IN (SELECT inbox_id_hash FROM inboxes WHERE created_date < CURRENT_DATE - $2::int)
                     FOR UPDATE SKIP LOCKED
                 )
                 """,
@@ -56,8 +56,8 @@ async def cleanup_expired_subscriptions():
             await conn.execute(
                 """
                 DELETE FROM inboxes
-                WHERE inbox_id IN (
-                    SELECT inbox_id FROM inboxes
+                WHERE inbox_id_hash IN (
+                    SELECT inbox_id_hash FROM inboxes
                     WHERE created_date < CURRENT_DATE - $1::int
                     FOR UPDATE SKIP LOCKED
                 )

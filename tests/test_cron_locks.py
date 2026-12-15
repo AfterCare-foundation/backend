@@ -18,7 +18,7 @@ OLD = "CURRENT_DATE - 181"
 RECENT = "CURRENT_DATE - 179"
 
 # table -> (insert statement with {age} for the date, lock statement, TTL in days, row count query)
-INBOX = f"INSERT INTO inboxes (inbox_id, secret_hash, created_date) VALUES ('{H}', '{H}', {{age}})"
+INBOX = f"INSERT INTO inboxes (inbox_id_hash, secret_hash, created_date) VALUES ('{H}', '{H}', {{age}})"
 TABLES = {
     "devices3": (
         f"INSERT INTO devices3 (device_id_hash, credential_hash, push_token, platform, last_seen) "
@@ -47,7 +47,7 @@ def count(table):
 
 def seed_message(age):
     sql(INBOX.format(age=RECENT))
-    sql(f"INSERT INTO inbox_messages (inbox_id, payload, created_date) VALUES ('{H}', '{BLOB}', {age})")
+    sql(f"INSERT INTO inbox_messages (inbox_id_hash, payload, created_date) VALUES ('{H}', '{BLOB}', {age})")
 
 
 def seed(table, expired):
@@ -80,7 +80,7 @@ def test_messages_expire_at_30_days_and_with_their_inbox_at_180(client):
     assert (count("inbox_messages"), count("inboxes")) == ("0", "1")
     sql("DELETE FROM inboxes")
     sql(INBOX.format(age=OLD))
-    sql(f"INSERT INTO inbox_messages (inbox_id, payload) VALUES ('{H}', '{BLOB}')")
+    sql(f"INSERT INTO inbox_messages (inbox_id_hash, payload) VALUES ('{H}', '{BLOB}')")
     cleanup(client)
     assert (count("inbox_messages"), count("inboxes")) == ("0", "0")
     # both the 31-day message and the one that went with its inbox were counted as expired
