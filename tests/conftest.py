@@ -179,6 +179,7 @@ def sent(monkeypatch):
         return PUSH_OK
 
     monkeypatch.setattr("app.services.v3_flow.send_push", fake)
+    monkeypatch.setattr("app.services.wake_hold.send_push", fake)
     return calls
 
 

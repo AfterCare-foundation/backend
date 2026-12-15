@@ -15,7 +15,7 @@ from app.config import settings
 from app.database import init_db, close_db
 from app import cron
 from app.routes import v3
-from app.services import alerts, breakers, push
+from app.services import alerts, breakers, push, wake_hold
 
 # Status and our own messages only. No request bodies, no client IPs.
 logging.basicConfig(
@@ -40,17 +40,29 @@ async def lifespan(app: FastAPI):
     breakers.reset_all()
 
     cleanup_task = None
+    hold_task = None
     if settings.run_background_jobs:
         cleanup_task = asyncio.create_task(cron.run_cleanup())
+        # The recipient hold (in memory only) runs only while its worker does.
+        wake_hold.tracker.active = True
+        hold_task = asyncio.create_task(wake_hold.run_worker())
         logger.info("Background jobs started")
 
     yield
 
-    tasks = [t for t in (cleanup_task,) if t]
+    wake_hold.tracker.active = False
+    tasks = [t for t in (cleanup_task, hold_task) if t]
     for task in tasks:
         task.cancel()
     # Let the jobs stop before the client and the pool they use are closed.
     await asyncio.gather(*tasks, return_exceptions=True)
+    # A graceful stop (SIGTERM on a deploy) sends every held push at once, so a deploy loses
+    # no buzz. Bounded by the push timeouts. The messages are in the tables either way.
+    try:
+        await wake_hold.send_held(wake_hold.tracker.drain())
+    except Exception as exc:
+        logger.error("Shutdown flush failed: %s", type(exc).__name__)
+    wake_hold.tracker.clear()
     await push.close_apns_client()
     await close_db()
     logger.info("AfterCare backend stopped")

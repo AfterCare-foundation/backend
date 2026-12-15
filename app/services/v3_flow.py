@@ -13,7 +13,7 @@ from fastapi import HTTPException
 
 import app.database as database
 from app.hashes import hash_hex_secret, sha256_bytes
-from app.services import breakers, stats
+from app.services import breakers, stats, wake_hold
 from app.services.devices import busy, prove_inboxes, unknown_inbox
 from app.services.push import PUSH_DEAD_TOKEN, PUSH_OK, send_push, wake_all
 
@@ -269,15 +269,23 @@ async def wake_devices(device_hashes: list[str]) -> None:
     """Wake each phone once, after the response is sent (so timing shows nothing).
 
     A device that isn't registered, or whose push fails, is only counted: there
-    is no retry queue, and the message waits in the inbox either way.
+    is no retry queue, and the message waits in the inbox either way. A phone over
+    the recipient hold is skipped (app/services/wake_hold.py).
     """
     try:
         async with database.pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT push_token, platform, lang FROM devices3 WHERE device_id_hash = ANY($1::char(64)[])",
+                "SELECT device_id_hash, push_token, platform, lang FROM devices3 "
+                "WHERE device_id_hash = ANY($1::char(64)[])",
                 device_hashes,
             )
-            targets = [(r["push_token"], r["platform"], r["lang"]) for r in rows]
+            # The recipient hold (in memory only): a phone over its limit is skipped here and
+            # woken later with the rest of its held wake-ups. Only registered devices are counted.
+            targets = [
+                (r["push_token"], r["platform"], r["lang"])
+                for r in rows
+                if wake_hold.tracker.admit(r["device_id_hash"])
+            ]
             results = await wake_all(targets, send=send_push)
             ok = sum(1 for r in results if r == PUSH_OK)
             dead = sum(1 for r in results if r == PUSH_DEAD_TOKEN)
