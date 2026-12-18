@@ -61,7 +61,9 @@ What no route can remove: a row whose proof the phone no longer holds (it lost t
 
 **Exposure window.** From the first scan until both phones confirm, a database copy plus that card's token opens the boxes and shows who met whom. It is normally minutes; it lasts until the 180-day expiry if one person scans and the other never opens the app. This is the one place the link exists, and no swap design avoids it.
 
-**One delivery per request.** The server accepts up to 100 deliveries per notify request, but the app sends **one**: rows written in one transaction sit together in a backup, and five messages in one request would link five inboxes as "same sender".
+**One delivery per request.** A notify request carries exactly **one** delivery; the server refuses more with `422`. Rows written in one transaction share a transaction id (`xmin`) and sit side by side on disk, so a batch would mark its inboxes as "same sender" in any database copy.
+
+Splitting alone does not hide that. Requests sent back to back get consecutive transaction ids and adjacent rows, which a database copy still shows (a `pg_dump` drops `xmin` but usually keeps the row order). The separation only helps if the app also **spaces the sends out in time**, so that other people's traffic lands in between; with few users there is little to land in between. Whether the app adds random delays (slower alerts for a bit more privacy) is a founders' decision. Whoever watches live traffic (the server process, Scalingo's router) sees the sends close together either way. What leaks is limited: "these inboxes got a message at about the same time". No table links an inbox to a device or a person, and messages are deleted once collected.
 
 ### The recipient hold
 
@@ -240,7 +242,7 @@ All ids and secrets are **64 lowercase hex characters** (32 random bytes). Every
 | `POST /v3/cards/pickup` | `{route_id, pickup_secret}` | `200 {"box":<other box or null>}`; `403 unknown_card` |
 | `POST /v3/cards/confirm` | `{route_id, pickup_secret}` | `200 {"status":"ok"}` (a second confirm changes nothing); `403 unknown_card` |
 | `POST /v3/cards/withdraw` | `{route_id, pickup_secret}` | `200 {"status":"ok"}`: this phone's box and pickup hash are gone (see "Withdrawing a waiting card"); `403 unknown_card` for an unknown card, a wrong secret and a repeat |
-| `POST /v3/notify` | `{campaign_id, deliveries: [{device_id, inbox_id, payload}]}` (1-100) | `200 {"status":"ok"}` (the same for known and unknown inboxes and devices); `409 campaign_already_used`; `503 busy` |
+| `POST /v3/notify` | `{campaign_id, deliveries: [{device_id, inbox_id, payload}]}` (exactly 1) | `200 {"status":"ok"}` (the same for known and unknown inboxes and devices); `409 campaign_already_used`; `503 busy` |
 | `POST /v3/inbox` | `{inboxes: [{inbox_id, inbox_secret}], first_open_today?, first_open_this_month?}` (1-100) | `200 {"messages": [{"id", "inbox_id", "enc"}]}`, oldest first, at most 200, deletes nothing; `403 unknown_inbox` |
 | `POST /v3/inbox/confirm` | `{inboxes, ids}` (ids 1-200) | `200 {"status":"ok","deleted":n}`; `403 unknown_inbox` |
 

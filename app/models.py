@@ -168,9 +168,15 @@ class V3Delivery(_V3Model):
         return require_blob("payload", v)
 
 
+# One delivery per notify request (README "One delivery per request"). Rows written in one
+# transaction share a transaction id and sit side by side on disk, so a batch would mark its
+# inboxes as "same sender" in any database copy. The list shape is kept so the body stays the same.
+MAX_DELIVERIES_PER_NOTIFY = 1
+
+
 class V3NotifyRequest(_V3Model):
     campaign_id: UUID
-    deliveries: list[V3Delivery] = Field(min_length=1, max_length=100)
+    deliveries: list[V3Delivery] = Field(min_length=1, max_length=MAX_DELIVERIES_PER_NOTIFY)
 
 
 class V3InboxRequest(_V3Model):

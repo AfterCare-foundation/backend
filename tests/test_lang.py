@@ -50,7 +50,8 @@ def test_notify_pushes_use_the_recipients_language(client, sent):
     register(client, "bob", lang="de")
     create_inbox(client, "a")
     create_inbox(client, "b")
-    client.post("/v3/notify", json=notify_body([delivery("alice", "a"), delivery("bob", "b")]))
+    client.post("/v3/notify", json=notify_body([delivery("alice", "a")]))
+    client.post("/v3/notify", json=notify_body([delivery("bob", "b")]))
     assert {c["push_token"]: c["lang"] for c in sent} == {
         push_token_for("alice"): "en", push_token_for("bob"): "de",
     }

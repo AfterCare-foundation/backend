@@ -68,13 +68,17 @@ def test_one_bad_delivery_stores_nothing_for_the_others(client, sent):
     assert stored() == "0"
 
 
-def test_101_deliveries_are_refused_and_100_are_accepted(client, sent):
+def test_a_notify_carries_exactly_one_delivery(client, sent):
+    """Rows of one transaction share a transaction id and sit side by side on disk: no batches."""
     create_inbox(client, "a")
-    assert post(client, notify_body([delivery("p", "a")] * 101)).status_code == 422
+    create_inbox(client, "b")
+    two = post(client, notify_body([delivery("p", "a"), delivery("p", "b")]))
+    assert two.status_code == 422
     assert stored() == "0"
-    assert post(client, notify_body([delivery("p", "a")] * 100)).status_code == 200
-    assert stored() == "100"
+    assert post(client, notify_body([delivery("p", "a")] * 100)).status_code == 422
     assert post(client, notify_body([])).status_code == 422
+    assert post(client, notify_body([delivery("p", "a")])).status_code == 200
+    assert stored() == "1"
 
 
 def test_a_sender_credential_or_any_unknown_field_is_refused(client, sent):
@@ -116,15 +120,16 @@ def test_the_used_campaign_table_holds_no_device_id(client, sent):
 
 def test_the_messages_breaker_gives_503_and_stores_nothing(client, sent, monkeypatch):
     create_inbox(client, "a")
-    monkeypatch.setattr(settings, "breaker_messages_per_hour", 2)
+    monkeypatch.setattr(settings, "breaker_messages_per_hour", 1)
+    assert post(client, notify_body([delivery("p", "a")])).status_code == 200
     campaign = str(uuid4())
-    response = post(client, notify_body([delivery("p", "a")] * 3, campaign))
+    response = post(client, notify_body([delivery("p", "a")], campaign))
     assert (response.status_code, response.json()) == (503, {"detail": "busy"})
-    assert stored() == "0"
+    assert stored() == "1"
     # the campaign id and the notify unit were given back
-    assert post(client, notify_body([delivery("p", "a")] * 2, campaign)).status_code == 200
+    monkeypatch.setattr(settings, "breaker_messages_per_hour", 2)
+    assert post(client, notify_body([delivery("p", "a")], campaign)).status_code == 200
     assert stored() == "2"
-    assert post(client, notify_body([delivery("p", "a")])).status_code == 503
 
 
 def test_the_notifies_breaker_gives_503(client, sent, monkeypatch):
@@ -145,12 +150,11 @@ def test_a_409_gives_the_breaker_units_back(client, sent, monkeypatch):
     assert post(client, notify_body([delivery("p", "a")])).status_code == 200
 
 
-def test_one_push_per_device_even_for_several_messages(client, sent):
+def test_a_notify_wakes_the_recipient_device_once(client, sent):
     register(client, "bob")
     create_inbox(client, "i1")
-    create_inbox(client, "i2")
-    post(client, notify_body([delivery("bob", "i1"), delivery("bob", "i2")]))
-    assert stored() == "2" and len(sent) == 1
+    post(client, notify_body([delivery("bob", "i1")]))
+    assert stored() == "1" and len(sent) == 1
 
 
 def test_a_dead_or_unknown_device_makes_no_difference_to_the_answer(client, monkeypatch):

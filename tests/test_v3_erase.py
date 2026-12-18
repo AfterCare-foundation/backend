@@ -142,7 +142,8 @@ def test_inboxes_are_deleted_in_batches_before_the_device_goes(client, sent):
     for name in names:
         create_inbox(client, name)
     create_inbox(client, "b1")
-    client.post("/v3/notify", json=notify_body([delivery("alice", "a0"), delivery("bob", "b1")]))
+    client.post("/v3/notify", json=notify_body([delivery("alice", "a0")]))
+    client.post("/v3/notify", json=notify_body([delivery("bob", "b1")]))
     assert (count("inboxes"), count("inbox_messages")) == ("131", "2")
 
     # 130 inboxes cannot go with DELETE /v3/devices (at most 100): two batches

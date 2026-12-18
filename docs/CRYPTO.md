@@ -103,7 +103,7 @@ v2.1 (slots, sealed push addresses, key boxes, `/v2` routes) is gone; its tables
 
 v3 is the only contract the server speaks. After both phones have received each other's contact and confirmed, the server holds nothing that links the two people, a phone to a card, or one inbox to another. The server has **no sender credential** on notify and keeps no sender counts: this is a founders' decision, and the app must carry its own sender limit.
 
-The app sends **one delivery per notify request**, one card or inbox per write request, even though the server accepts up to 100 deliveries. Rows written in one transaction sit together in a backup, so a request with five deliveries would link five inboxes as "same sender".
+The app sends **one delivery per notify request** (the server refuses more), and one card or inbox per write request. Rows written in one transaction share a transaction id and sit side by side on disk, so a request with five deliveries would link five inboxes as "same sender". Separate requests sent back to back still get consecutive transaction ids and adjacent rows, so the separation only helps if the app also spaces its sends out in time (README, "One delivery per request").
 
 Hex is lowercase, no `0x`, no colons.
 
@@ -163,7 +163,7 @@ Bodies refuse unknown fields. Every id and secret is exactly 64 lowercase hex. E
 | `POST /v3/cards/pickup` | `route_id, pickup_secret` | `{"box":<other box or null>}` | `403 unknown_card` |
 | `POST /v3/cards/confirm` | `route_id, pickup_secret` | `{"status":"ok"}` | `403 unknown_card` |
 | `POST /v3/cards/withdraw` | `route_id, pickup_secret` | `{"status":"ok"}` | `403 unknown_card` |
-| `POST /v3/notify` | `campaign_id, deliveries:[{device_id, inbox_id, payload}]` (1–100) | `{"status":"ok"}` | `409 campaign_already_used`, `503 busy` |
+| `POST /v3/notify` | `campaign_id, deliveries:[{device_id, inbox_id, payload}]` (exactly 1) | `{"status":"ok"}` | `409 campaign_already_used`, `503 busy` |
 | `POST /v3/inbox` | `inboxes:[{inbox_id, inbox_secret}]` (1–100), `first_open_today?`, `first_open_this_month?` | `{"messages":[{"id","inbox_id","enc"}]}` (at most 200, oldest first) | `403 unknown_inbox` |
 | `POST /v3/inbox/confirm` | `inboxes:[…]`, `ids:[uuid]` (1–200) | `{"status":"ok","deleted":n}` | `403 unknown_inbox` |
 
@@ -181,7 +181,7 @@ Notes:
 
 ### 5.5 Phone-side rules
 
-- One delivery per notify request; one card or inbox per write request.
+- One delivery per notify request (the server answers `422` to more); one card or inbox per write request. Back-to-back requests still sit next to each other in the database, so spacing them out in time is what adds privacy.
 - Call `POST /v3/devices` at every launch, at most once a day.
 - Call `POST /v3/inboxes` before the card scan.
 - Confirm only after storing the received box.

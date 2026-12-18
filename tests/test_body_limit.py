@@ -76,7 +76,8 @@ def test_body_exactly_at_cap_reaches_the_route(client):
 
 def test_worst_legal_notify_fits_under_the_cap(client, sent):
     create_inbox(client, "w")
-    body = notify_body([delivery(f"d{i}", "w", f"c{i}") for i in range(100)], "12345678-1234-4234-8234-123456789abc")
+    # one delivery per request is the most a notify may carry
+    body = notify_body([delivery("d0", "w", "c0")], "12345678-1234-4234-8234-123456789abc")
     assert len(json.dumps(body).encode()) < MAX_REQUEST_BODY
     response = client.post("/v3/notify", json=body)
     assert response.status_code == 200, response.text

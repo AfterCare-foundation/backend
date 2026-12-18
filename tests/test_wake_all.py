@@ -49,32 +49,34 @@ def _install(monkeypatch, behave):
     monkeypatch.setattr("app.services.v3_flow.send_push", fake)
 
 
-def _recipients(client, n):
-    from tests.conftest import create_inbox, delivery, register
+def _wake(client, n):
+    """Register n phones and wake them together, as the release of held wake-ups does.
+
+    A notify carries one delivery, so several phones are woken at once only by
+    wake_devices with several devices; it runs on the app's own event loop and pool.
+    """
+    from app.services import v3_flow
+    from tests.conftest import device, raw_hash, register
 
     for i in range(n):
         register(client, f"d{i}")
-        create_inbox(client, f"i{i}")
-    return [delivery(f"d{i}", f"i{i}", f"m{i}") for i in range(n)]
+    client.portal.call(v3_flow.wake_devices, [raw_hash(device(f"d{i}")["device_id"]) for i in range(n)])
 
 
 def test_six_recipients_are_woken_in_parallel(client, monkeypatch):
-    from tests.conftest import notify_body
-
     async def slow(_token):
         await asyncio.sleep(0.4)
         return PUSH_OK
 
     _install(monkeypatch, slow)
-    deliveries = _recipients(client, 6)
     start = time.monotonic()
-    assert client.post("/v3/notify", json=notify_body(deliveries)).status_code == 200
+    _wake(client, 6)
     assert time.monotonic() - start < 6 * 0.4  # not one after the other
     assert sql("SELECT value FROM daily_stats WHERE metric = 'pushes_ok'") == "6"
 
 
 def test_a_hanging_push_fails_and_the_others_are_woken(client, monkeypatch):
-    from tests.conftest import notify_body, push_token_for
+    from tests.conftest import push_token_for
 
     monkeypatch.setattr(push, "WAKE_TIMEOUT_SECONDS", 0.3)
     hang = push_token_for("d0")
@@ -85,27 +87,24 @@ def test_a_hanging_push_fails_and_the_others_are_woken(client, monkeypatch):
         return PUSH_OK
 
     _install(monkeypatch, behave)
-    assert client.post("/v3/notify", json=notify_body(_recipients(client, 3))).status_code == 200
+    _wake(client, 3)
     assert sql("SELECT value FROM daily_stats WHERE metric = 'pushes_ok'") == "2"
     assert sql("SELECT value FROM daily_stats WHERE metric = 'pushes_failed'") == "1"
-    assert sql("SELECT count(*) FROM inbox_messages") == "3"  # the messages are safe either way
 
 
 def test_a_push_that_raises_counts_as_failed_and_logs_no_message(client, monkeypatch, caplog):
-    from tests.conftest import notify_body
-
     async def boom(_token):
         raise RuntimeError(MARKER)
 
     _install(monkeypatch, boom)
     with caplog.at_level(logging.DEBUG):
-        assert client.post("/v3/notify", json=notify_body(_recipients(client, 2))).status_code == 200
+        _wake(client, 2)
     assert sql("SELECT value FROM daily_stats WHERE metric = 'pushes_failed'") == "2"
     assert MARKER not in caplog.text
 
 
 def test_results_reach_the_right_device(client, monkeypatch):
-    from tests.conftest import notify_body, push_token_for
+    from tests.conftest import push_token_for
 
     dead = push_token_for("d1")
 
@@ -113,6 +112,6 @@ def test_results_reach_the_right_device(client, monkeypatch):
         return PUSH_DEAD_TOKEN if token == dead else PUSH_OK
 
     _install(monkeypatch, behave)
-    client.post("/v3/notify", json=notify_body(_recipients(client, 3)))
+    _wake(client, 3)
     assert sql("SELECT value FROM daily_stats WHERE metric = 'pushes_ok'") == "2"
     assert sql("SELECT value FROM daily_stats WHERE metric = 'pushes_dead'") == "1"
