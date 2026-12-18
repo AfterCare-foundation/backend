@@ -6,7 +6,7 @@ import pytest
 
 from app.config import settings
 from tests.conftest import (
-    create_inbox, delivery, device, fetch, inbox_of, notify_body, payload_for, register, sql,
+    create_inbox, delivery, device, fetch, inbox_of, notify_body, payload_for, post_concurrently, register, sql,
 )
 
 
@@ -228,3 +228,18 @@ def test_a_reregistration_during_the_send_keeps_the_new_token(client, sent, monk
 
     assert token_of("bob") == push_token_for("bob-new")
     assert sql("SELECT value FROM daily_stats WHERE metric = 'pushes_dead'") == "1"
+
+
+def test_more_concurrent_notifies_than_pool_connections_all_finish(client, sent):
+    """Each wake-up needs a pool connection: the request must not hold its own meanwhile."""
+    import app.database as database
+
+    n = database.pool.get_max_size() * 2
+    for i in range(n):
+        register(client, f"d{i}")
+        create_inbox(client, f"i{i}")
+    bodies = [notify_body([delivery(f"d{i}", f"i{i}")]) for i in range(n)]
+    responses = post_concurrently(client, "/v3/notify", bodies)
+    assert {r.status_code for r in responses} == {200}
+    assert stored() == str(n)
+    assert len(sent) == n

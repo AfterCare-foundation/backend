@@ -6,6 +6,7 @@
 import asyncpg
 from fastapi import APIRouter, BackgroundTasks, Depends
 
+import app.database as database
 from app.database import get_db
 from app.models import (
     V3CardProof,
@@ -69,10 +70,12 @@ async def withdraw_card(body: V3CardProof, conn: asyncpg.Connection = Depends(ge
 
 
 @router.post("/notify")
-async def notify(
-    body: V3NotifyRequest, background: BackgroundTasks, conn: asyncpg.Connection = Depends(get_db)
-):
-    device_hashes = await v3_flow.run_notify(conn, body)
+async def notify(body: V3NotifyRequest, background: BackgroundTasks):
+    # Its own connection, given back before the response. The wake-up task below needs one
+    # from the same pool; a connection from Depends(get_db) is held until that task ends,
+    # so enough notifies at once held every connection while their wake-ups waited: a hang.
+    async with database.pool.acquire() as conn:
+        device_hashes = await v3_flow.run_notify(conn, body)
     if device_hashes:
         # After the response: a push and no push take the same time (invariant 4).
         background.add_task(v3_flow.wake_devices, device_hashes)
