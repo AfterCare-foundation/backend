@@ -80,12 +80,13 @@ A phone that would be woken more than **5 times in a rolling 24 hours** gets its
 
 Notify carries **no sender credential**, and the server keeps no sender counts. This is the founders' choice, so the server cannot know from whom a notification comes. The cost: the server has **no per-sender limit**. Its only brakes are:
 
-- the global hourly circuit breakers, including `BREAKER_MESSAGES_PER_HOUR` (stored messages per hour, default 1000), which is the only volume brake;
+- a cap per inbox: an inbox holds at most `INBOX_MAX_MESSAGES` (default 50) unread messages; past that a delivery is dropped with the same `200` as an unknown inbox, so a flood fills only the inboxes it targets and wakes their phone no more;
+- the global hourly circuit breakers (defaults 50,000 notifies and 50,000 stored messages per hour). Only a message actually stored counts toward the messages breaker, so junk sent to unknown or full inboxes does not use up real users' budget. Every notify still counts toward the notifies breaker, since each writes a campaign id: a flood of junk large enough to trip it stops notify for everyone for the rest of the hour. A breaker is a server-wide guard, not a fairness control;
 - the recipient hold above;
 - the 30-day message expiry;
 - the app's own limits: at most 3 alerts per card per rolling 24 hours on the receiving side, and dropping alerts no card key opens.
 
-Anyone who learns an inbox id can store messages in it until a breaker trips. **The app's sender limit (3 campaigns per rolling 24 hours per device) must exist before release.**
+Anyone who learns an inbox id can store messages in it until it is full or a breaker trips. **The app's sender limit (3 campaigns per rolling 24 hours per device) must exist before release.**
 
 ### Residuals
 
@@ -158,7 +159,8 @@ See `.env.example`. Important flags:
 | `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_BUNDLE_ID`, `APNS_PRODUCTION` | Apple push settings. `APNS_PRODUCTION=true` for TestFlight and App Store builds; required, with the key ID and team ID, when `ENVIRONMENT=production`.                                                                               |
 | `APNS_KEY` / `APNS_KEY_FILE`                                       | The `.p8` key: its text in `APNS_KEY` (for hosts without secret files), or a file path. Never commit it.                                                                                                                             |
 | `MAILBOX_TTL_DAYS`                                                 | Days an alert waits in an inbox for the app to fetch it, and a used campaign id is kept (default 30).                                                                                                                                |
-| `BREAKER_NEW_SLOTS_PER_HOUR`, `BREAKER_NOTIFIES_PER_HOUR`, `BREAKER_MESSAGES_PER_HOUR` | Circuit breakers per clock hour, per process: most new devices, inboxes and cards, most accepted notifies, and most stored messages (defaults 1000, 500 and 1000). Over the limit the route answers `503 busy`. `BREAKER_MESSAGES_PER_HOUR` is the server's only volume brake, since there is no sender limit. Set well above real peak; the founders tune them. |
+| `BREAKER_NEW_SLOTS_PER_HOUR`, `BREAKER_NOTIFIES_PER_HOUR`, `BREAKER_MESSAGES_PER_HOUR` | Circuit breakers per clock hour, per process: most new devices, inboxes and cards; most notifies (every one, also to an unknown inbox); most stored messages (only those actually stored). Defaults 1000, 50,000 and 50,000. Over the limit the route answers `503 busy` for everyone, so set them far above real peak; the founders tune them. |
+| `INBOX_MAX_MESSAGES` | Unread messages one inbox may hold (default 50). Past it a delivery is dropped with the same `200` as an unknown inbox; confirming messages makes room again. |
 | `RUN_BACKGROUND_JOBS`                                              | The daily cleanup and the recipient hold in this process. With `false` no wake-up is ever held. Cleanup deletes expired devices, cards, burned cards and inboxes (`SUBSCRIPTION_TTL_DAYS`, 180 days), unfetched messages and used campaigns (`MAILBOX_TTL_DAYS`, 30 days). It never waits on a row a live request holds: that row is skipped and expires one daily run later. |
 | `SUBSCRIPTION_TTL_DAYS`                                            | Days a card, inbox, burned card or unseen device is kept (default 180).                                                                                                                                                              |
 | `ALERT_EMAILS`, `ALERT_FROM`, `SMTP_*`, `ALERT_FAILURE_RATE`, `ALERT_MIN_PUSHES` | Email alerts to the founders when delivery fails; off while `ALERT_EMAILS` is empty. See [Delivery alerts](#delivery-alerts). |

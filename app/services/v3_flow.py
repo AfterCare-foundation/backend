@@ -12,6 +12,7 @@ import asyncpg
 from fastapi import HTTPException
 
 import app.database as database
+from app.config import settings
 from app.hashes import hash_hex_secret, sha256_bytes
 from app.services import breakers, stats, wake_hold
 from app.services.devices import busy, clear_dead_tokens, prove_inboxes, unknown_inbox
@@ -246,10 +247,19 @@ async def withdraw_card(conn: asyncpg.Connection, body) -> None:
 # --- notify --------------------------------------------------------------------
 
 
+class _MessagesFull(Exception):
+    """Raised inside the notify transaction so the campaign claim rolls back."""
+
+
 async def run_notify(conn: asyncpg.Connection, body) -> list[str]:
     """Claim the campaign, store the messages. Returns the device hashes to wake.
 
     No credential and no sender state: nothing here says who sent it (S2).
+
+    Two breakers, counted differently: every notify takes a notify unit (each
+    one writes a campaign id, junk included); only a message actually stored
+    takes a message unit, so junk sent to unknown or full inboxes leaves real
+    users' budget alone. A full inbox drops the delivery with the same 200.
     """
     n = len(body.deliveries)
     notify_hour = breakers.notifies.try_acquire()
@@ -257,14 +267,9 @@ async def run_notify(conn: asyncpg.Connection, body) -> list[str]:
         if breakers.notifies.trip():
             await stats.bump(conn, stats.BREAKER_TRIPS)
         raise busy()
-    messages_hour = breakers.messages.try_acquire(n)
-    if messages_hour is None:
-        breakers.notifies.release(notify_hour)
-        if breakers.messages.trip():
-            await stats.bump(conn, stats.BREAKER_TRIPS)
-        raise busy()
 
     accepted = False
+    message_hours: list[int] = []
     stored = 0
     wake: dict[str, None] = {}
     try:
@@ -278,21 +283,36 @@ async def run_notify(conn: asyncpg.Connection, body) -> list[str]:
             # Sorted by inbox hash, so two overlapping notifies lock in the same order.
             targets = sorted(((hash_hex_secret(d.inbox_id), d) for d in body.deliveries), key=lambda t: t[0])
             for inbox_hash, d in targets:
-                # FOR KEY SHARE: the inbox can't be deleted under the insert.
+                # FOR NO KEY UPDATE: the inbox can't be deleted under the insert, and two
+                # notifies to one inbox take turns, so the unread cap can't be raced past.
                 if await conn.fetchval(
-                    "SELECT 1 FROM inboxes WHERE inbox_id_hash = $1 FOR KEY SHARE", inbox_hash
+                    "SELECT 1 FROM inboxes WHERE inbox_id_hash = $1 FOR NO KEY UPDATE", inbox_hash
                 ) is None:
                     continue  # silently dropped: the answer is the same
+                unread = await conn.fetchval(
+                    "SELECT count(*) FROM inbox_messages WHERE inbox_id_hash = $1", inbox_hash
+                )
+                if unread >= settings.inbox_max_messages:
+                    continue  # full: silently dropped, the same answer as an unknown inbox
+                hour = breakers.messages.try_acquire()
+                if hour is None:
+                    raise _MessagesFull()
+                message_hours.append(hour)
                 await conn.execute(
                     "INSERT INTO inbox_messages (inbox_id_hash, payload) VALUES ($1, $2)", inbox_hash, d.payload
                 )
                 stored += 1
                 wake[hash_hex_secret(d.device_id)] = None
         accepted = True
+    except _MessagesFull:
+        if breakers.messages.trip():
+            await stats.bump(conn, stats.BREAKER_TRIPS)
+        raise busy() from None
     finally:
         if not accepted:
             breakers.notifies.release(notify_hour)
-            breakers.messages.release(messages_hour, n)
+            for hour in message_hours:
+                breakers.messages.release(hour)
 
     await stats.bump(conn, stats.MESSAGES_SENT, stored)
     await stats.bump(conn, stats.DELIVERIES_NO_RECIPIENT, n - stored)

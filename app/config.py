@@ -60,13 +60,19 @@ class Settings(BaseSettings):
     # How long a notification waits in the recipient's mailbox for the app to fetch it.
     mailbox_ttl_days: int = 30
 
-    # Global circuit breakers (per process, per clock hour). Set well above
-    # real peak; the founders tune them. Over the limit the route answers 503 busy.
+    # Global circuit breakers (per process, per clock hour). A server-wide guard,
+    # not a fairness control: set far above real peak, since a trip stops everyone.
+    # The founders tune them. Over the limit the route answers 503 busy.
     breaker_new_slots_per_hour: int = 1000
-    breaker_notifies_per_hour: int = 500
-    # Stored messages per hour. With no sender limit on the server (founders' decision),
-    # this is the only brake on storage and push volume.
-    breaker_messages_per_hour: int = 1000
+    # Every notify counts here, also one to an unknown inbox: each one writes a
+    # campaign id. This guards the database against junk.
+    breaker_notifies_per_hour: int = 50_000
+    # Stored messages per hour. Only a message actually stored counts, so junk sent
+    # to unknown or full inboxes does not use up real users' budget.
+    breaker_messages_per_hour: int = 50_000
+    # Unread messages one inbox may hold. Over this a delivery is dropped silently,
+    # with the same 200 as an unknown inbox: a flood can only fill the inboxes it targets.
+    inbox_max_messages: int = 50
 
     # Delivery alert emails to the founders. ALERT_EMAILS is comma-separated and
     # parsed by parse_alert_emails (pydantic would want JSON for a list). Empty = alerts off.
