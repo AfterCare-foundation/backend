@@ -67,9 +67,9 @@ async def cleanup_expired_subscriptions():
 
             result = await conn.execute(
                 """
-                DELETE FROM waiting_cards
+                DELETE FROM cards_waiting
                 WHERE route_id IN (
-                    SELECT route_id FROM waiting_cards
+                    SELECT route_id FROM cards_waiting
                     WHERE created_date < CURRENT_DATE - $1::int
                     FOR UPDATE SKIP LOCKED
                 )
@@ -80,9 +80,9 @@ async def cleanup_expired_subscriptions():
 
             await conn.execute(
                 """
-                DELETE FROM burned_cards
+                DELETE FROM cards_burned
                 WHERE route_id_hash IN (
-                    SELECT route_id_hash FROM burned_cards
+                    SELECT route_id_hash FROM cards_burned
                     WHERE burned_date < CURRENT_DATE - $1::int
                     FOR UPDATE SKIP LOCKED
                 )
@@ -92,9 +92,9 @@ async def cleanup_expired_subscriptions():
 
             await conn.execute(
                 """
-                DELETE FROM devices3
+                DELETE FROM devices
                 WHERE device_id_hash IN (
-                    SELECT device_id_hash FROM devices3
+                    SELECT device_id_hash FROM devices
                     WHERE last_seen < CURRENT_DATE - $1::int
                     FOR UPDATE SKIP LOCKED
                 )
@@ -104,9 +104,9 @@ async def cleanup_expired_subscriptions():
 
             await conn.execute(
                 """
-                DELETE FROM used_campaigns3
+                DELETE FROM campaigns_used
                 WHERE campaign_id IN (
-                    SELECT campaign_id FROM used_campaigns3
+                    SELECT campaign_id FROM campaigns_used
                     WHERE used_date < CURRENT_DATE - $1::int
                     FOR UPDATE SKIP LOCKED
                 )

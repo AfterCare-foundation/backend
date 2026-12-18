@@ -36,6 +36,16 @@
 
 BEGIN;
 
+-- Added with migration 014. 014 renames devices3 to devices, and the DROP below
+-- names a table called devices (the v1 one). Once 014 has run, re-running this
+-- file would drop the live device table. cards_waiting exists only after 014.
+DO $$
+BEGIN
+    IF to_regclass('cards_waiting') IS NOT NULL THEN
+        RAISE EXCEPTION 'migration 012 must not run after 014: it would drop the devices table';
+    END IF;
+END $$;
+
 DROP TABLE IF EXISTS
     slot_mailbox, slots, burned_routes, used_campaigns,
     mailbox, token_subscriptions, notification_campaigns, burned_codes,

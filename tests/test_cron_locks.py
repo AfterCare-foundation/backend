@@ -20,23 +20,23 @@ RECENT = "CURRENT_DATE - 179"
 # table -> (insert statement with {age} for the date, lock statement, TTL in days, row count query)
 INBOX = f"INSERT INTO inboxes (inbox_id_hash, secret_hash, created_date) VALUES ('{H}', '{H}', {{age}})"
 TABLES = {
-    "devices3": (
-        f"INSERT INTO devices3 (device_id_hash, credential_hash, push_token, platform, last_seen) "
+    "devices": (
+        f"INSERT INTO devices (device_id_hash, credential_hash, push_token, platform, last_seen) "
         f"VALUES ('{H}', '{H}', 't', 'ios', {{age}})",
-        "SELECT 1 FROM devices3 FOR UPDATE", 180,
+        "SELECT 1 FROM devices FOR UPDATE", 180,
     ),
-    "waiting_cards": (
-        f"INSERT INTO waiting_cards (route_id, box_1, pickup_hash_1, created_date) VALUES ('{H}', '{BLOB}', '{H}', {{age}})",
-        "SELECT 1 FROM waiting_cards FOR UPDATE", 180,
+    "cards_waiting": (
+        f"INSERT INTO cards_waiting (route_id, box_1, pickup_hash_1, created_date) VALUES ('{H}', '{BLOB}', '{H}', {{age}})",
+        "SELECT 1 FROM cards_waiting FOR UPDATE", 180,
     ),
-    "burned_cards": (
-        f"INSERT INTO burned_cards (route_id_hash, burned_date) VALUES ('{H}', {{age}})",
-        "SELECT 1 FROM burned_cards FOR UPDATE", 180,
+    "cards_burned": (
+        f"INSERT INTO cards_burned (route_id_hash, burned_date) VALUES ('{H}', {{age}})",
+        "SELECT 1 FROM cards_burned FOR UPDATE", 180,
     ),
     "inboxes": (INBOX, "SELECT 1 FROM inboxes FOR UPDATE", 180),
-    "used_campaigns3": (
-        "INSERT INTO used_campaigns3 (campaign_id, used_date) VALUES ('6f9619ff-8b86-d011-b42d-00c04fc964ff', {age})",
-        "SELECT 1 FROM used_campaigns3 FOR UPDATE", 30,
+    "campaigns_used": (
+        "INSERT INTO campaigns_used (campaign_id, used_date) VALUES ('6f9619ff-8b86-d011-b42d-00c04fc964ff', {age})",
+        "SELECT 1 FROM campaigns_used FOR UPDATE", 30,
     ),
 }
 
@@ -118,7 +118,7 @@ def test_a_message_held_by_a_request_is_skipped_then_expires_next_run(client):
 
 
 def test_cleanup_waits_for_nobody_while_the_job_lock_is_held_elsewhere(client):
-    seed("burned_cards", expired=True)
+    seed("cards_burned", expired=True)
 
     async def run():
         other = await asyncpg.connect(TEST_DATABASE_URL)
@@ -132,9 +132,9 @@ def test_cleanup_waits_for_nobody_while_the_job_lock_is_held_elsewhere(client):
             await other.close()
 
     client.portal.call(run)
-    assert count("burned_cards") == "1"  # another process owns the job: this run did nothing
+    assert count("cards_burned") == "1"  # another process owns the job: this run did nothing
     cleanup(client)
-    assert count("burned_cards") == "0"
+    assert count("cards_burned") == "0"
 
 
 def test_the_lock_is_gone_after_a_failed_cleanup(client, monkeypatch):
@@ -145,15 +145,15 @@ def test_the_lock_is_gone_after_a_failed_cleanup(client, monkeypatch):
     with pytest.raises(RuntimeError):
         client.portal.call(cron.cleanup_expired_subscriptions)
     monkeypatch.undo()
-    seed("burned_cards", expired=True)
+    seed("cards_burned", expired=True)
     cleanup(client)
-    assert count("burned_cards") == "0"
+    assert count("cards_burned") == "0"
 
 
 def test_the_snapshot_counts_the_v3_tables(client):
-    sql(f"INSERT INTO waiting_cards (route_id, box_1, pickup_hash_1) VALUES ('{H}', '{BLOB}', '{H}')")
-    sql(f"INSERT INTO burned_cards (route_id_hash) VALUES ('{sha256_hex('b')}')")
-    sql(f"INSERT INTO devices3 (device_id_hash, credential_hash, push_token, platform) VALUES ('{H}', '{H}', 't', 'ios')")
+    sql(f"INSERT INTO cards_waiting (route_id, box_1, pickup_hash_1) VALUES ('{H}', '{BLOB}', '{H}')")
+    sql(f"INSERT INTO cards_burned (route_id_hash) VALUES ('{sha256_hex('b')}')")
+    sql(f"INSERT INTO devices (device_id_hash, credential_hash, push_token, platform) VALUES ('{H}', '{H}', 't', 'ios')")
     cleanup(client)
     got = dict(r.split("=") for r in sql("SELECT metric || '=' || value FROM daily_stats").splitlines())
     assert (got["active_codes"], got["active_devices"], got["waiting_messages"]) == ("2", "1", "0")

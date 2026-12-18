@@ -109,9 +109,9 @@ def test_the_used_campaign_table_holds_no_device_id(client, sent):
     post(client, notify_body([delivery("bob", "a")]))
     assert sql(
         "SELECT string_agg(column_name, ',' ORDER BY column_name) FROM information_schema.columns "
-        "WHERE table_name = 'used_campaigns3'"
+        "WHERE table_name = 'campaigns_used'"
     ) == "campaign_id,used_date"
-    assert device("bob")["device_id"] not in sql("SELECT string_agg(t::text, ' ') FROM used_campaigns3 t")
+    assert device("bob")["device_id"] not in sql("SELECT string_agg(t::text, ' ') FROM campaigns_used t")
 
 
 def test_the_messages_breaker_gives_503_and_stores_nothing(client, sent, monkeypatch):

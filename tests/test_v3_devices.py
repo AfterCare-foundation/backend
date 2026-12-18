@@ -8,14 +8,14 @@ MISMATCH = {"detail": "device_mismatch"}
 
 
 def lang():
-    return sql("SELECT lang FROM devices3")
+    return sql("SELECT lang FROM devices")
 
 
 def test_register_without_lang_stores_en(client):
     register(client, "alice")
     assert lang() == "en"
-    assert sql("SELECT device_id_hash FROM devices3") == raw_hash(device("alice")["device_id"])
-    assert sql("SELECT credential_hash FROM devices3") == raw_hash(device("alice")["device_credential"])
+    assert sql("SELECT device_id_hash FROM devices") == raw_hash(device("alice")["device_id"])
+    assert sql("SELECT credential_hash FROM devices") == raw_hash(device("alice")["device_credential"])
 
 
 def test_an_update_without_lang_keeps_de_and_with_lang_changes_it(client):
@@ -23,7 +23,7 @@ def test_an_update_without_lang_keeps_de_and_with_lang_changes_it(client):
     assert lang() == "de"
     client.post("/v3/devices", json={**device("alice"), "push_token": sha256_hex("new-token")})
     assert lang() == "de"
-    assert sql("SELECT push_token FROM devices3") == sha256_hex("new-token")
+    assert sql("SELECT push_token FROM devices") == sha256_hex("new-token")
     client.post("/v3/devices", json={**device("alice"), "lang": "en"})
     assert lang() == "en"
 
@@ -36,13 +36,13 @@ def test_other_lang_values_become_en_and_are_not_echoed(client):
 
 def test_a_wrong_credential_gets_403_and_nothing_changes(client):
     register(client, "alice", lang="de")
-    before = sql("SELECT push_token || lang FROM devices3")
+    before = sql("SELECT push_token || lang FROM devices")
     response = client.post("/v3/devices", json={
         **device("alice"), "device_credential": sha256_hex("evil"), "push_token": sha256_hex("evil-token"), "lang": "en",
     })
     assert (response.status_code, response.json()) == (403, MISMATCH)
-    assert sql("SELECT push_token || lang FROM devices3") == before
-    assert sql("SELECT count(*) FROM devices3") == "1"
+    assert sql("SELECT push_token || lang FROM devices") == before
+    assert sql("SELECT count(*) FROM devices") == "1"
 
 
 def test_the_push_token_format_is_checked_and_not_echoed(client, caplog):
@@ -52,7 +52,7 @@ def test_the_push_token_format_is_checked_and_not_echoed(client, caplog):
         assert token[:8] not in response.text
     assert client.post("/v3/devices", json={**device("alice"), "platform": "windows"}).status_code == 422
     assert "x" * 5 not in caplog.text
-    assert sql("SELECT count(*) FROM devices3") == "0"
+    assert sql("SELECT count(*) FROM devices") == "0"
 
 
 def test_the_new_device_breaker_refuses_new_devices_but_not_updates(client, monkeypatch):
@@ -79,7 +79,7 @@ def test_delete_my_data_removes_the_device_its_inboxes_and_messages_and_nothing_
     create_inbox(client, "b1")
     client.post("/v3/notify", json=notify_body([delivery("alice", "a1"), delivery("bob", "b1")]))
     client.post("/v3/cards", json={"route_id": "ab" * 32, "pickup_secret": "cd" * 32, "box": delivery("x", "y")["payload"]})
-    tables = ("devices3", "waiting_cards", "burned_cards", "inboxes", "inbox_messages", "used_campaigns3")
+    tables = ("devices", "cards_waiting", "cards_burned", "inboxes", "inbox_messages", "campaigns_used")
     before = {t: int(sql(f"SELECT count(*) FROM {t}")) for t in tables}
     stats_before = sql("SELECT count(*) FROM daily_stats WHERE metric = 'delete_requests'")
 
@@ -89,8 +89,8 @@ def test_delete_my_data_removes_the_device_its_inboxes_and_messages_and_nothing_
     })
     assert (response.status_code, response.json()) == (200, {"status": "ok"})
     after = {t: int(sql(f"SELECT count(*) FROM {t}")) for t in tables}
-    assert after == {**before, "devices3": 1, "inboxes": 1, "inbox_messages": 1}
-    assert sql("SELECT device_id_hash FROM devices3") == raw_hash(device("bob")["device_id"])
+    assert after == {**before, "devices": 1, "inboxes": 1, "inbox_messages": 1}
+    assert sql("SELECT device_id_hash FROM devices") == raw_hash(device("bob")["device_id"])
     assert sql("SELECT inbox_id_hash FROM inboxes") == raw_hash(inbox_of("b1")["inbox_id"])
     assert stats_before == "0" and sql("SELECT value FROM daily_stats WHERE metric = 'delete_requests'") == "1"
     assert fetch(client, "b1").status_code == 200
@@ -108,14 +108,14 @@ def test_delete_with_a_wrong_credential_or_a_foreign_inbox_deletes_nothing(clien
     assert wrong.json() == MISMATCH
     foreign = client.request("DELETE", "/v3/devices", json={**mine, "inboxes": [inbox_of("a1"), {**inbox_of("b1"), "inbox_secret": sha256_hex("guess")}]})
     assert (foreign.status_code, foreign.json()) == (403, {"detail": "unknown_inbox"})
-    assert (sql("SELECT count(*) FROM devices3"), sql("SELECT count(*) FROM inboxes")) == ("2", "2")
+    assert (sql("SELECT count(*) FROM devices"), sql("SELECT count(*) FROM inboxes")) == ("2", "2")
 
 
 def test_delete_accepts_no_inboxes_and_a_new_device_id_can_register_after(client):
     register(client, "alice")
     body = {"device_id": device("alice")["device_id"], "device_credential": device("alice")["device_credential"], "inboxes": []}
     assert client.request("DELETE", "/v3/devices", json=body).status_code == 200
-    assert sql("SELECT count(*) FROM devices3") == "0"
+    assert sql("SELECT count(*) FROM devices") == "0"
     assert client.request("DELETE", "/v3/devices", json=body).status_code == 403
     register(client, "alice")
-    assert sql("SELECT count(*) FROM devices3") == "1"
+    assert sql("SELECT count(*) FROM devices") == "1"

@@ -11,6 +11,7 @@ from app.models import (
     V3CardProof,
     V3CreateInboxRequest,
     V3DeleteDeviceRequest,
+    V3DeleteInboxesRequest,
     V3DeviceRequest,
     V3InboxConfirmRequest,
     V3InboxRequest,
@@ -40,6 +41,11 @@ async def create_inbox(body: V3CreateInboxRequest, conn: asyncpg.Connection = De
     return {"status": "ok"}
 
 
+@router.delete("/inboxes")
+async def delete_inboxes(body: V3DeleteInboxesRequest, conn: asyncpg.Connection = Depends(get_db)):
+    return {"status": "ok", "deleted": await devices.delete_inboxes(conn, body)}
+
+
 @router.post("/cards")
 async def join_card(body: V3JoinCardRequest, conn: asyncpg.Connection = Depends(get_db)):
     return await v3_flow.join_card(conn, body)
@@ -53,6 +59,12 @@ async def pickup_card(body: V3CardProof, conn: asyncpg.Connection = Depends(get_
 @router.post("/cards/confirm")
 async def confirm_card(body: V3CardProof, conn: asyncpg.Connection = Depends(get_db)):
     await v3_flow.confirm_card(conn, body)
+    return {"status": "ok"}
+
+
+@router.post("/cards/withdraw")
+async def withdraw_card(body: V3CardProof, conn: asyncpg.Connection = Depends(get_db)):
+    await v3_flow.withdraw_card(conn, body)
     return {"status": "ok"}
 
 

@@ -159,6 +159,7 @@ def test_v3_validation_errors_do_not_echo_the_input(plain_client, caplog):
         ("/v3/cards", {"route_id": marker, "pickup_secret": marker, "box": marker}),
         ("/v3/notify", {"campaign_id": marker, "deliveries": [{"device_id": marker, "inbox_id": marker, "payload": marker}]}),
         ("/v3/inbox/confirm", {"inboxes": [], "ids": [marker]}),
+        ("/v3/cards/withdraw", {"route_id": marker, "pickup_secret": marker}),
     ]
     with caplog.at_level(logging.DEBUG):
         for path, body in bodies:
@@ -176,6 +177,7 @@ def test_v3_list_lengths_are_enforced(plain_client):
     assert plain_client.request("DELETE", "/v3/devices", json={
         "device_id": "a" * 64, "device_credential": "b" * 64, "inboxes": many,
     }).status_code == 422
+    assert plain_client.request("DELETE", "/v3/inboxes", json={"inboxes": many}).status_code == 422
 
 
 def test_cleanup_failures_log_job_and_type_only(client, monkeypatch, caplog):

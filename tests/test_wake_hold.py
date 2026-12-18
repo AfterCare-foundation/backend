@@ -329,7 +329,7 @@ def test_a_token_cleared_while_held_gets_no_call_at_the_flush(client, sent, hold
     from tests.conftest import token_of
 
     due = _held_bob(client, hold, clock)
-    sql(f"UPDATE devices3 SET push_token = '' WHERE device_id_hash = '{raw_hash(device('bob')['device_id'])}'")
+    sql(f"UPDATE devices SET push_token = '' WHERE device_id_hash = '{raw_hash(device('bob')['device_id'])}'")
     calls = []
     _go_dead(monkeypatch, calls=calls)
     flush(client, due)

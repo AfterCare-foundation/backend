@@ -127,7 +127,7 @@ async def send_held(keys: list[str]) -> None:
     try:
         async with database.pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT device_id_hash, push_token, platform, lang FROM devices3 "
+                "SELECT device_id_hash, push_token, platform, lang FROM devices "
                 "WHERE device_id_hash = ANY($1::char(64)[]) AND push_token <> ''",
                 keys,
             )

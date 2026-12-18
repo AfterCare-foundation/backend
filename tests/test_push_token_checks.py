@@ -61,7 +61,7 @@ def test_a_stored_malformed_token_is_counted_dead_by_notify_and_never_sent(clien
     monkeypatch.setattr(settings, "push_stub_mode", False)
     register(client, "bob")
     create_inbox(client, "a")
-    sql("UPDATE devices3 SET push_token = 'MARKERxyz/../x'")  # a row from before the format was checked
+    sql("UPDATE devices SET push_token = 'MARKERxyz/../x'")  # a row from before the format was checked
     assert client.post("/v3/notify", json=notify_body([delivery("bob", "a")])).status_code == 200
     assert attempts == []
     assert sql("SELECT value FROM daily_stats WHERE metric = 'pushes_dead'") == "1"
@@ -71,13 +71,13 @@ def test_register_refuses_a_malformed_token_and_keeps_the_stored_one(client, cap
     from tests.conftest import device, register
 
     body = register(client, "bob")
-    stored = sql("SELECT push_token FROM devices3")
+    stored = sql("SELECT push_token FROM devices")
     for platform, token, marker in BAD_SUBSCRIBE_TOKENS:
         caplog.clear()
         response = client.post("/v3/devices", json={**body, "platform": platform, "push_token": token})
         assert response.status_code == 422
         assert marker not in response.text and marker not in caplog.text
-    assert sql("SELECT push_token FROM devices3") == stored
+    assert sql("SELECT push_token FROM devices") == stored
     assert device("bob")["push_token"] == stored
 
 
@@ -87,4 +87,4 @@ def test_an_upper_case_ios_token_is_accepted_and_stored_unchanged(client):
     token = ("DEADBEEF" * 8)
     response = client.post("/v3/devices", json={**device("bob"), "push_token": token})
     assert response.status_code == 200
-    assert sql("SELECT push_token FROM devices3") == token
+    assert sql("SELECT push_token FROM devices") == token

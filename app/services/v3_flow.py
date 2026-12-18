@@ -121,7 +121,7 @@ async def join_card(conn: asyncpg.Connection, body) -> dict:
             # Two scans of one card run one after the other.
             await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", body.route_id)
             row = await conn.fetchrow(
-                "SELECT box_1, box_2, pickup_hash_1, pickup_hash_2 FROM waiting_cards WHERE route_id = $1",
+                "SELECT box_1, box_2, pickup_hash_1, pickup_hash_2 FROM cards_waiting WHERE route_id = $1",
                 body.route_id,
             )
 
@@ -129,13 +129,13 @@ async def join_card(conn: asyncpg.Connection, body) -> dict:
                 # A re-scan by one of the two holders. created_date is left alone: it does
                 # not extend expiry.
                 if ph == row["pickup_hash_1"] and row["pickup_hash_2"] is None:
-                    await conn.execute("UPDATE waiting_cards SET box_1 = $2 WHERE route_id = $1", body.route_id, body.box)
+                    await conn.execute("UPDATE cards_waiting SET box_1 = $2 WHERE route_id = $1", body.route_id, body.box)
                     return {"status": "waiting"}
                 other = row["box_2"] if ph == row["pickup_hash_1"] else row["box_1"]
                 return {"status": "paired", "box": other}
 
             route_hash = sha256_bytes(bytes.fromhex(body.route_id))
-            if await conn.fetchval("SELECT 1 FROM burned_cards WHERE route_id_hash = $1", route_hash):
+            if await conn.fetchval("SELECT 1 FROM cards_burned WHERE route_id_hash = $1", route_hash):
                 raise code_in_use()
             if row is not None and row["pickup_hash_2"] is not None:
                 raise code_in_use()
@@ -145,15 +145,15 @@ async def join_card(conn: asyncpg.Connection, body) -> dict:
                 raise _Busy
             if row is not None:
                 await conn.execute(
-                    "UPDATE waiting_cards SET box_2 = $2, pickup_hash_2 = $3 WHERE route_id = $1",
+                    "UPDATE cards_waiting SET box_2 = $2, pickup_hash_2 = $3 WHERE route_id = $1",
                     body.route_id, body.box, ph,
                 )
-                await conn.execute("INSERT INTO burned_cards (route_id_hash) VALUES ($1)", route_hash)
+                await conn.execute("INSERT INTO cards_burned (route_id_hash) VALUES ($1)", route_hash)
                 exchanged = True
                 result = {"status": "paired", "box": row["box_1"]}
             else:
                 await conn.execute(
-                    "INSERT INTO waiting_cards (route_id, box_1, pickup_hash_1) VALUES ($1, $2, $3)",
+                    "INSERT INTO cards_waiting (route_id, box_1, pickup_hash_1) VALUES ($1, $2, $3)",
                     body.route_id, body.box, ph,
                 )
                 joined = True
@@ -176,7 +176,7 @@ async def join_card(conn: asyncpg.Connection, body) -> dict:
 async def _lock_card(conn, body):
     """The card row, locked, and which slot (1 or 2) this pickup secret holds. 403 otherwise."""
     row = await conn.fetchrow(
-        "SELECT box_1, box_2, pickup_hash_1, pickup_hash_2 FROM waiting_cards WHERE route_id = $1 FOR UPDATE",
+        "SELECT box_1, box_2, pickup_hash_1, pickup_hash_2 FROM cards_waiting WHERE route_id = $1 FOR UPDATE",
         body.route_id,
     )
     ph = hash_hex_secret(body.pickup_secret)
@@ -200,13 +200,46 @@ async def confirm_card(conn: asyncpg.Connection, body) -> None:
     async with conn.transaction():
         row, k = await _lock_card(conn, body)
         if k == 1 and row["pickup_hash_2"] is not None:
-            await conn.execute("UPDATE waiting_cards SET box_2 = NULL WHERE route_id = $1", body.route_id)
+            await conn.execute("UPDATE cards_waiting SET box_2 = NULL WHERE route_id = $1", body.route_id)
         elif k == 2:
-            await conn.execute("UPDATE waiting_cards SET box_1 = NULL WHERE route_id = $1", body.route_id)
+            await conn.execute("UPDATE cards_waiting SET box_1 = NULL WHERE route_id = $1", body.route_id)
         await conn.execute(
-            "DELETE FROM waiting_cards WHERE route_id = $1 "
+            "DELETE FROM cards_waiting WHERE route_id = $1 "
             "AND pickup_hash_2 IS NOT NULL AND box_1 IS NULL AND box_2 IS NULL",
             body.route_id,
+        )
+
+
+async def withdraw_card(conn: asyncpg.Connection, body) -> None:
+    """The phone takes its own box back ("Delete my data"). One card per request.
+
+    The pickup secret is the proof; an unknown card and a wrong secret both give 403 unknown_card.
+    - The partner has not scanned: the row is deleted. The card is not burned (it
+      is burned only when a second phone scans), so the card can be used again.
+    - The partner has scanned: only this phone's box and pickup hash go. The card
+      stays burned (the second scan burned it) and is never reopened. The partner
+      keeps its own box and pickup hash; a row left with no box is deleted.
+    """
+    async with conn.transaction():
+        # The same lock join_card takes, so a scan and a withdrawal of one card run one after the other.
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", body.route_id)
+        row, k = await _lock_card(conn, body)
+        if k == 1 and row["pickup_hash_2"] is None:
+            await conn.execute("DELETE FROM cards_waiting WHERE route_id = $1", body.route_id)
+        elif k == 1:
+            # pickup_hash_1 cannot be NULL, so the partner moves into slot 1.
+            # Every right-hand side reads the old row.
+            await conn.execute(
+                "UPDATE cards_waiting SET box_1 = box_2, pickup_hash_1 = pickup_hash_2, "
+                "box_2 = NULL, pickup_hash_2 = NULL WHERE route_id = $1",
+                body.route_id,
+            )
+        else:
+            await conn.execute(
+                "UPDATE cards_waiting SET box_2 = NULL, pickup_hash_2 = NULL WHERE route_id = $1", body.route_id
+            )
+        await conn.execute(
+            "DELETE FROM cards_waiting WHERE route_id = $1 AND box_1 IS NULL AND box_2 IS NULL", body.route_id
         )
 
 
@@ -237,7 +270,7 @@ async def run_notify(conn: asyncpg.Connection, body) -> list[str]:
     try:
         async with conn.transaction():
             claimed = await conn.fetchval(
-                "INSERT INTO used_campaigns3 (campaign_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING 1",
+                "INSERT INTO campaigns_used (campaign_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING 1",
                 body.campaign_id,
             )
             if claimed is None:
@@ -278,7 +311,7 @@ async def wake_devices(device_hashes: list[str]) -> None:
     try:
         async with database.pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT device_id_hash, push_token, platform, lang FROM devices3 "
+                "SELECT device_id_hash, push_token, platform, lang FROM devices "
                 "WHERE device_id_hash = ANY($1::char(64)[]) AND push_token <> ''",
                 device_hashes,
             )

@@ -127,6 +127,16 @@ class V3DeleteDeviceRequest(_V3Model):
         return self
 
 
+class V3DeleteInboxesRequest(_V3Model):
+    """Delete inboxes without touching the device: for phones with more than 100 of them."""
+    inboxes: list[V3InboxProof] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_unique(self):
+        _require_unique([i.inbox_id for i in self.inboxes], "inbox_id")
+        return self
+
+
 class V3CreateInboxRequest(V3InboxProof):
     pass
 

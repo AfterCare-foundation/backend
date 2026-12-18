@@ -18,12 +18,12 @@ After the two people on a card have swapped contacts and confirmed, the server h
 
 | Table | What it holds, and why | Deleted by |
 |---|---|---|
-| `devices3` | `SHA-256` of the random device id (to address the phone) and of the device credential (to prove updates and "delete my data"), the real push token and platform (Apple/Google need it; the token is emptied once Apple or Google report it dead, and comes back when the app registers again), the push language, the UTC date created and last seen | "Delete my data"; **180 days** unseen (`SUBSCRIPTION_TTL_DAYS`) |
-| `waiting_cards` | The card's `route_id` while it waits, two locked contact boxes (`box_1`, `box_2`), and a hash of each scanner's pickup secret | Each box when the phone it is for confirms; the whole row when both have; **180 days** |
-| `burned_cards` | `SHA-256` of the `route_id` of a used card, so a third scan is refused. Nothing about who | **180 days** |
-| `inboxes` | `SHA-256` of the inbox id (to find it; a database copy can't be used to post into it) and a hash of its secret | "Delete my data" (the phone lists its inboxes); **180 days after creation** |
+| `devices` | `SHA-256` of the random device id (to address the phone) and of the device credential (to prove updates and "delete my data"), the real push token and platform (Apple/Google need it; the token is emptied once Apple or Google report it dead, and comes back when the app registers again), the push language, the UTC date created and last seen | "Delete my data"; **180 days** unseen (`SUBSCRIPTION_TTL_DAYS`) |
+| `cards_waiting` | The card's `route_id` while it waits, two locked contact boxes (`box_1`, `box_2`), and a hash of each scanner's pickup secret | Each box when the phone it is for confirms; the whole row when both have; a phone's own box and pickup hash when it withdraws (`POST /v3/cards/withdraw`); **180 days** |
+| `cards_burned` | `SHA-256` of the `route_id` of a used card, so a third scan is refused. Nothing about who | **180 days** |
+| `inboxes` | `SHA-256` of the inbox id (to find it; a database copy can't be used to post into it) and a hash of its secret | "Delete my data" (the phone lists its inboxes, `DELETE /v3/inboxes` in batches of 100, then `DELETE /v3/devices`); **180 days after creation** |
 | `inbox_messages` | A 380-char locked alert under the inbox id's hash, with a date only | The app's confirm after fetching; with its inbox; **30 days** (`MAILBOX_TTL_DAYS`) |
-| `used_campaigns3` | A campaign id, so a repeated send is refused (`409 campaign_already_used`). No device id | **30 days** |
+| `campaigns_used` | A campaign id, so a repeated send is refused (`409 campaign_already_used`). No device id | **30 days** |
 | `daily_stats` | Anonymous **daily counts** for reporting: a date, a metric name and a number. Kept after the cleanup | never |
 
 Not stored: the raw card token, names, email, phone numbers, location, IP addresses, the plaintext STI type, the sender of a message, any sender count, and the recipient hold (below).
@@ -44,6 +44,20 @@ The infection name is chosen in the **app** at notify time and encrypted on the 
 4. **Each phone stores the box it received, then confirms** (`POST /v3/cards/confirm`). That deletes the box it received. The card row goes when both have confirmed.
 5. **Notify:** the sender sends `{device_id, inbox_id, payload}`. The server stores the payload under `inbox_id` and wakes `device_id`. There is no scheduling and no sender credential.
 6. The recipient opens the app, calls `POST /v3/inbox`, decrypts, then calls `POST /v3/inbox/confirm`. Fetching alone deletes nothing, so a crash cannot lose a message.
+
+**Withdrawing a waiting card.** `POST /v3/cards/withdraw` lets a phone take its own box back (it is part of "Delete my data"; one card per request, proved by the pickup secret):
+
+- **The partner has not scanned:** the row is deleted and the card is **not burned** (only a second scan burns a card), so the card can be used again.
+- **The partner has scanned:** only this phone's box and pickup hash go; nothing of the withdrawing phone stays in the row. The card **stays burned**: the second scan burned it, and a withdrawal never reopens it, so nobody new can take the freed slot. The partner keeps its own box and pickup hash (when the withdrawing phone was the first scanner, the partner's data moves into slot 1, because `pickup_hash_1` cannot be empty). The partner's `pickup` then answers `{"box": null}`. A row left with no box is deleted.
+- An unknown card and a wrong pickup secret give the same `403 unknown_card`. A second withdrawal gets `403 unknown_card` too.
+
+**"Delete my data", in this order** (the app builds it against these routes):
+
+1. `POST /v3/cards/withdraw` for each card whose pickup secret the phone still holds (one card per request).
+2. `DELETE /v3/inboxes` for all its inboxes, in batches of at most 100. A repeated batch is harmless (`deleted` is 0).
+3. `DELETE /v3/devices` last, with `inboxes: []`. It removes the device row. Send inboxes there only if you did not delete them in step 2: an inbox that is already gone makes that request fail with `403 unknown_inbox` and delete nothing.
+
+What no route can remove: a row whose proof the phone no longer holds (it lost the pickup secret or an inbox secret). Those rows expire after 180 days.
 
 **Exposure window.** From the first scan until both phones confirm, a database copy plus that card's token opens the boxes and shows who met whom. It is normally minutes; it lasts until the 180-day expiry if one person scans and the other never opens the app. This is the one place the link exists, and no swap design avoids it.
 
@@ -82,7 +96,9 @@ Anyone who learns an inbox id can store messages in it until a breaker trips. **
 
 ## Setup (local)
 
-You need **Python 3.11**, [**uv**](https://docs.astral.sh/uv/) and **PostgreSQL**. This project uses a dedicated database so it stays separate from other work on the same machine.
+You need **Python 3.11**, [**uv**](https://docs.astral.sh/uv/) and **PostgreSQL**. The tests pass on PostgreSQL 16, 17 and 18 (a new Scalingo add-on is 18). This project uses a dedicated database so it stays separate from other work on the same machine.
+
+On macOS without Homebrew: `uv python install 3.11` gets Python, and [Postgres.app](https://postgresapp.com/) gets PostgreSQL (add `/Applications/Postgres.app/Contents/Versions/17/bin` to your `PATH` for `psql`).
 
 ```bash
 # Database (once)
@@ -108,6 +124,8 @@ uv run uvicorn app.main:app --reload --no-access-log
 - API docs (only if `ENVIRONMENT=development`): [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
 
 Never commit `.env`, `.venv/`, or `secrets/`.
+
+The loops above are for a **new** database. On one that already has data, apply only the files it has not had: 012 drops tables and **refuses to run again** once 014 has run (it would otherwise drop the live `devices` table), so the whole loop stops there by design.
 
 PowerShell equivalent of the migrations loop (use `-d aftercare_test` for the test database):
 
@@ -170,6 +188,14 @@ Mail is always encrypted: port 465 uses implicit TLS; any other port must offer 
 
 ### Test instance on Scalingo
 
+`aftercare-backend-dev` (Paris region) is the test instance. Things that are easy to get wrong there:
+
+- **One PostgreSQL add-on per app.** Scalingo refuses a second one (`422 app → has already this addon`). To replace the database (for example after a credential exposure, when the only database user is protected and its password cannot be changed), remove the add-on, add a new one (`scalingo --app aftercare-backend-dev addons-add postgresql postgresql-starter-512`), apply every file in `migrations/` to it, point `DATABASE_URL` at the new add-on's `SCALINGO_POSTGRESQL_URL`, and deploy. The data is gone with the old add-on.
+- **`DATABASE_URL` is a copy.** The add-on sets `SCALINGO_POSTGRESQL_URL`; the app reads `DATABASE_URL`. After a database change set it without printing it: `scalingo --app aftercare-backend-dev env-set "DATABASE_URL=$(scalingo --app aftercare-backend-dev env-get SCALINGO_POSTGRESQL_URL)"`. Do not paste variable values into chat or logs, and mind that `APNS_KEY` spans several lines.
+- **Migrations without `psql` or an SSH key.** `scalingo --app <app> run --file <script.py> --file migrations/0NN_name.sql python /tmp/uploads/<script.py>` runs a script inside a one-off container (uploads land in `/tmp/uploads/`), where the app's own `asyncpg` can apply the files. The container sees the app's variables, so the script reads the URL from the environment and prints nothing secret.
+- **Deploying without `git push`.** `git push scalingo main` needs your SSH key registered in Scalingo. Without one: stage the files into a folder, `tar` that folder, then `scalingo --app <app> deploy <archive.tar.gz> <label>`. The archive must hold **directory entries** (use `tar` on a folder, not a bare file list) and no macOS `._*` files (`COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata`), or the build fails with `invalid err file`.
+- **Timeline.** `scalingo --app <app> timeline` shows who changed which variable names and when, without values.
+
 Procfile and `.python-version` are all it needs. Set `ENVIRONMENT=development`, `RUN_BACKGROUND_JOBS=true` and `WEB_CONCURRENCY=1` (one process is enough for a test instance), and add the PostgreSQL add-on. `/docs` is open in this mode, so use it for test data only.
 
 Push has two modes. With `PUSH_STUB_MODE=true` pushes are only logged and nobody's phone buzzes; messages still land in the inbox, so an app can already fetch them. For real iOS push (TestFlight builds) set `PUSH_STUB_MODE=false`, `APNS_PRODUCTION=true`, `APNS_BUNDLE_ID`, `APNS_KEY_ID`, `APNS_TEAM_ID` and `APNS_KEY` (the `.p8` text; keep the file itself out of every repo). A failed push is logged as `APNs push failed: status=… reason=…`, with Apple's reason word and never the token.
@@ -184,9 +210,10 @@ Push has two modes. With `PUSH_STUB_MODE=true` pushes are only logged and nobody
    ```
 
    It drops every v1 and v2.1 table (`IF EXISTS`, so it does not matter that Scalingo may never have had 008-011), creates the v3 tables and keeps `daily_stats`. It runs in one transaction: on any error nothing changes. Running it twice is harmless. If the `published_stats` view is missing (migration 010 never ran), apply `migrations/010_published_stats.sql` the same way; it is safe to repeat.
-3. **Apply 013** the same way (`psql -v ON_ERROR_STOP=1 "<tunnel URL>" -f migrations/013_inbox_id_hash.sql`). It replaces each stored inbox id by its `SHA-256` in place, keeps the foreign key and indexes, and runs in one transaction. Running it twice is harmless. **Do not re-run 012 after 013**: 012 fails on the renamed column (checked on a scratch schema) and changes nothing. Run 013 directly before the deploy, back to back: the old code fails on the inbox routes once 013 has run, and the new code fails without it. There is no down-migration. If the deploy fails, fix forward or restore the backup.
-4. **Deploy** the code.
-5. **Alerts stop working** between this deploy and the moment both founders have installed the `/v3` app and re-scanned, because old app builds get `404` on every old path. Only the two founders use the app, so there is no side-by-side period.
+3. **Apply 013** the same way (`psql -v ON_ERROR_STOP=1 "<tunnel URL>" -f migrations/013_inbox_id_hash.sql`). It replaces each stored inbox id by its `SHA-256` in place, keeps the foreign key and indexes, and runs in one transaction. Running it twice is harmless. **Do not re-run 012 after 013**: 012 fails on the renamed column (checked on a scratch schema) and changes nothing. Run 013, then 014 and the deploy, back to back: the old code fails on the inbox routes once 013 has run, and the new code fails without it. There is no down-migration. If the deploy fails, fix forward or restore the backup.
+4. **Apply 014** (`psql -v ON_ERROR_STOP=1 "<tunnel URL>" -f migrations/014_table_names.sql`). It renames `devices3` to `devices`, `waiting_cards` to `cards_waiting`, `burned_cards` to `cards_burned` and `used_campaigns3` to `campaigns_used`, with their primary keys, CHECK constraints and indexes. Nothing is copied or dropped, so every row stays. One transaction; running it twice is harmless; it raises an error, and changes nothing, if a new name is already taken or the end state is not reached. **Run it directly before the deploy, back to back:** the code and this file do not work with each other's names (the old code fails on every v3 route once 014 has run, and the new code fails without it), so the app answers `500` between the two steps. There is no down-migration. **Do not re-run 012 after 014**: 012 drops a table called `devices` (the v1 one), which is now the live device table; 012 now refuses to run once `cards_waiting` exists.
+5. **Deploy** the code.
+6. **Alerts stop working** between this deploy and the moment both founders have installed the `/v3` app and re-scanned, because old app builds get `404` on every old path. Only the two founders use the app, so there is no side-by-side period.
 
 An older `.env` may still hold settings that no longer exist; unknown settings in `.env` stop startup. Delete these lines: `MAX_SUBSCRIPTIONS_PER_DAY`, `DEAD_TOKEN_GRACE_DAYS`, `NOTIFY_RATE_LIMIT_DAYS`, `NOTIFY_MAX_CAMPAIGNS`, `NOTIFY_MAX_CAMPAIGNS_PER_DAY`, `NOTIFY_MAX_CONTACTS_PER_CAMPAIGN`. On Scalingo, remove the same variables from the app's environment. Optionally add `BREAKER_MESSAGES_PER_HOUR`.
 
@@ -208,9 +235,11 @@ All ids and secrets are **64 lowercase hex characters** (32 random bytes). Every
 | `POST /v3/devices` | `{device_id, device_credential, push_token, platform, lang?}` | `200 {"status":"ok"}`; `403 device_mismatch`; `503 busy` for a new device while over the hourly limit |
 | `DELETE /v3/devices` | `{device_id, device_credential, inboxes: [{inbox_id, inbox_secret}]}` (0-100) | `200 {"status":"ok"}` and the device, those inboxes and their messages are gone; `403 device_mismatch` (unknown and wrong are the same); `403 unknown_inbox` deletes nothing |
 | `POST /v3/inboxes` | `{inbox_id, inbox_secret}` | `200 {"status":"ok"}` (an existing id is never changed); `503 busy` |
+| `DELETE /v3/inboxes` | `{inboxes: [{inbox_id, inbox_secret}]}` (1-100) | `200 {"status":"ok","deleted":n}`: every listed inbox whose secret matches, and its messages, are gone. No device credential. A wrong secret or an unknown id is not an error: it counts 0, so a repeat after a lost answer is safe |
 | `POST /v3/cards` | `{route_id, pickup_secret, box}` | `200 {"status":"waiting"}` or `200 {"status":"paired","box":<other box or null>}`; `409 code_in_use` for a full or burned card (one identical answer); `503 busy` |
 | `POST /v3/cards/pickup` | `{route_id, pickup_secret}` | `200 {"box":<other box or null>}`; `403 unknown_card` |
 | `POST /v3/cards/confirm` | `{route_id, pickup_secret}` | `200 {"status":"ok"}` (a second confirm changes nothing); `403 unknown_card` |
+| `POST /v3/cards/withdraw` | `{route_id, pickup_secret}` | `200 {"status":"ok"}`: this phone's box and pickup hash are gone (see "Withdrawing a waiting card"); `403 unknown_card` for an unknown card, a wrong secret and a repeat |
 | `POST /v3/notify` | `{campaign_id, deliveries: [{device_id, inbox_id, payload}]}` (1-100) | `200 {"status":"ok"}` (the same for known and unknown inboxes and devices); `409 campaign_already_used`; `503 busy` |
 | `POST /v3/inbox` | `{inboxes: [{inbox_id, inbox_secret}], first_open_today?, first_open_this_month?}` (1-100) | `200 {"messages": [{"id", "inbox_id", "enc"}]}`, oldest first, at most 200, deletes nothing; `403 unknown_inbox` |
 | `POST /v3/inbox/confirm` | `{inboxes, ids}` (ids 1-200) | `200 {"status":"ok","deleted":n}`; `403 unknown_inbox` |
@@ -230,7 +259,7 @@ app/main.py              FastAPI app, logging, no access log, shutdown flush of 
 app/routes/v3.py         HTTP handlers (thin)
 app/services/            v3 flow, devices, circuit breakers, recipient hold (in memory), push (stub/APNs/FCM)
 app/cron.py              Daily cleanup of every table at its expiry
-migrations/              SQL, applied in order (001-011 are history; 012 drops the v1 and v2.1 tables and creates the v3 tables; 013 stores inbox ids hashed)
+migrations/              SQL, applied in order (001-011 are history; 012 drops the v1 and v2.1 tables and creates the v3 tables; 013 stores inbox ids hashed; 014 renames the v3 tables without numbers)
 docs/CRYPTO.md           What the app must do so both sides agree (keys, boxes, hashing, encryption, test vectors)
 pyproject.toml, uv.lock  Dependencies (ranges) and the exact pinned versions
 ```

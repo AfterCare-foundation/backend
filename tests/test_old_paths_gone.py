@@ -37,11 +37,12 @@ OLD_REQUESTS = [
     ("POST", "/v2/forget", {"cards": [CARD]}),
 ]
 
+# "devices" was a v1 table; since migration 014 it is the name of the v3 device table.
 OLD_TABLES = (
-    "devices", "token_subscriptions", "mailbox", "notification_campaigns", "burned_codes",
+    "token_subscriptions", "mailbox", "notification_campaigns", "burned_codes",
     "slots", "slot_mailbox", "burned_routes", "used_campaigns",
 )
-NEW_TABLES = ("devices3", "waiting_cards", "burned_cards", "inboxes", "inbox_messages", "used_campaigns3")
+NEW_TABLES = ("devices", "cards_waiting", "cards_burned", "inboxes", "inbox_messages", "campaigns_used")
 
 
 @pytest.mark.parametrize("method,path,body", OLD_REQUESTS, ids=[f"{m} {p}" for m, p, _ in OLD_REQUESTS])

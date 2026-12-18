@@ -90,9 +90,11 @@ def test_endpoints_are_in_the_doc():
     doc = _v3()
     for path in (
         "/v3/devices", "/v3/inboxes", "/v3/cards", "/v3/cards/pickup", "/v3/cards/confirm",
-        "/v3/notify", "/v3/inbox", "/v3/inbox/confirm",
+        "/v3/cards/withdraw", "/v3/notify", "/v3/inbox", "/v3/inbox/confirm",
     ):
-        assert f"`{'POST' if path != '/v3/devices' else 'POST'} {path}" in doc
+        assert f"`POST {path}" in doc
+    for line in ("`DELETE /v3/devices", "`DELETE /v3/inboxes"):
+        assert line in doc
     for detail in ("device_mismatch", "unknown_inbox", "code_in_use", "unknown_card", "campaign_already_used", "busy"):
         assert detail in doc
     assert "one delivery per notify request" in doc.lower()

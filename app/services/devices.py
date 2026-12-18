@@ -31,20 +31,20 @@ def busy() -> HTTPException:
 # lang is passed twice, raw: omitted means 'en' for a new device and "keep the
 # stored value" for an existing one. EXCLUDED.lang would already hold the default.
 _UPSERT = """
-INSERT INTO devices3 (device_id_hash, credential_hash, push_token, platform, lang)
+INSERT INTO devices (device_id_hash, credential_hash, push_token, platform, lang)
 VALUES ($1, $2, $3, $4, COALESCE($5::text, 'en'))
 ON CONFLICT (device_id_hash) DO UPDATE
     SET push_token = EXCLUDED.push_token,
         platform = EXCLUDED.platform,
-        lang = COALESCE($5::text, devices3.lang),
+        lang = COALESCE($5::text, devices.lang),
         last_seen = CURRENT_DATE
-    WHERE devices3.credential_hash = EXCLUDED.credential_hash
+    WHERE devices.credential_hash = EXCLUDED.credential_hash
 RETURNING (xmax = 0) AS inserted
 """
 
 # Used while the new-device breaker is full: only an existing device may update.
 _UPDATE_ONLY = """
-UPDATE devices3
+UPDATE devices
 SET push_token = $3, platform = $4, lang = COALESCE($5::text, lang), last_seen = CURRENT_DATE
 WHERE device_id_hash = $1 AND credential_hash = $2
 RETURNING 1
@@ -82,7 +82,7 @@ async def delete_device(conn: asyncpg.Connection, body) -> None:
     """Delete the device, the inboxes it proves (their messages cascade) and nothing else."""
     async with conn.transaction():
         found = await conn.fetchval(
-            "SELECT 1 FROM devices3 WHERE device_id_hash = $1 AND credential_hash = $2 FOR UPDATE",
+            "SELECT 1 FROM devices WHERE device_id_hash = $1 AND credential_hash = $2 FOR UPDATE",
             hash_hex_secret(body.device_id),
             hash_hex_secret(body.device_credential),
         )
@@ -96,9 +96,29 @@ async def delete_device(conn: asyncpg.Connection, body) -> None:
                 raise unknown_inbox()
             await conn.execute("DELETE FROM inboxes WHERE inbox_id_hash = ANY($1::char(64)[])", id_hashes)
         await conn.execute(
-            "DELETE FROM devices3 WHERE device_id_hash = $1", hash_hex_secret(body.device_id)
+            "DELETE FROM devices WHERE device_id_hash = $1", hash_hex_secret(body.device_id)
         )
     await stats.bump(conn, stats.DELETE_REQUESTS)
+
+
+async def delete_inboxes(conn: asyncpg.Connection, body) -> int:
+    """Delete every listed inbox whose secret matches (its messages cascade). Returns how many went.
+
+    No device credential: an inbox is linked to no device (invariant 2), and the
+    inbox secret is the proof. A wrong secret and an unknown id both count 0 and
+    give the same answer. A repeat after a lost response finds nothing left and
+    answers 200 with 0, so "Delete my data" can be resumed.
+    """
+    result = await conn.execute(
+        """
+        DELETE FROM inboxes i
+        USING unnest($1::char(64)[], $2::char(64)[]) AS t(id, h)
+        WHERE i.inbox_id_hash = t.id AND i.secret_hash = t.h
+        """,
+        [hash_hex_secret(i.inbox_id) for i in body.inboxes],
+        [hash_hex_secret(i.inbox_secret) for i in body.inboxes],
+    )
+    return int(result.split()[-1])
 
 
 async def prove_inboxes(conn: asyncpg.Connection, id_hashes: list[str], secret_hashes: list[str]) -> int:
@@ -122,4 +142,4 @@ async def clear_dead_tokens(conn: asyncpg.Connection, pairs: list[tuple[str, str
     """
     if not pairs:
         return
-    await conn.executemany("UPDATE devices3 SET push_token = '' WHERE device_id_hash = $1 AND push_token = $2", pairs)
+    await conn.executemany("UPDATE devices SET push_token = '' WHERE device_id_hash = $1 AND push_token = $2", pairs)

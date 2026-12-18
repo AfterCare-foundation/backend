@@ -76,9 +76,9 @@ async def record_snapshot(conn: asyncpg.Connection) -> None:
                 INSERT INTO daily_stats (day, metric, value)
                 SELECT CURRENT_DATE, m.metric, m.value FROM (
                     SELECT $1::text AS metric,
-                           ((SELECT COUNT(*) FROM waiting_cards WHERE pickup_hash_2 IS NULL)
-                            + (SELECT COUNT(*) FROM burned_cards))::bigint AS value
-                    UNION ALL SELECT $2, COUNT(*) FROM devices3
+                           ((SELECT COUNT(*) FROM cards_waiting WHERE pickup_hash_2 IS NULL)
+                            + (SELECT COUNT(*) FROM cards_burned))::bigint AS value
+                    UNION ALL SELECT $2, COUNT(*) FROM devices
                     UNION ALL SELECT $3, COUNT(*) FROM inbox_messages
                 ) m
                 ON CONFLICT (day, metric) DO UPDATE SET value = EXCLUDED.value

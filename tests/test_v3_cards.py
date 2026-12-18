@@ -20,7 +20,7 @@ def test_a_full_swap_gives_each_phone_the_others_contact(client):
         "device_id": device("alice")["device_id"], "inbox_id": inbox_of("alice:swap")["inbox_id"],
     }
     assert card_call(client, "pickup", p["card"], "bob").json() == {"box": p["boxes"]["alice"]}
-    assert rows("burned_cards") == "1"
+    assert rows("cards_burned") == "1"
 
 
 def test_a_third_scan_is_refused_the_same_way_before_and_after_both_confirm(client):
@@ -30,7 +30,7 @@ def test_a_third_scan_is_refused_the_same_way_before_and_after_both_confirm(clie
     assert (full.status_code, full.json()) == (409, REFUSED)
     card_call(client, "confirm", c, "alice")
     card_call(client, "confirm", c, "bob")
-    assert rows("waiting_cards") == "0"
+    assert rows("cards_waiting") == "0"
     burned = scan(client, c, "carol")
     assert (burned.status_code, burned.json()) == (409, REFUSED)
     assert burned.content == full.content
@@ -39,11 +39,11 @@ def test_a_third_scan_is_refused_the_same_way_before_and_after_both_confirm(clie
 
 def test_a_burned_card_refuses_everyone_but_stores_nothing(client):
     pair(client, "burn")
-    before = (rows("waiting_cards"), rows("burned_cards"))
+    before = (rows("cards_waiting"), rows("cards_burned"))
     for who in ("alice", "bob", "dave"):
         response = scan(client, card("burn"), who)
         assert (response.status_code, response.json()) == (409, REFUSED)
-    assert (rows("waiting_cards"), rows("burned_cards")) == before
+    assert (rows("cards_waiting"), rows("cards_burned")) == before
 
 
 def test_a_wrong_pickup_secret_gets_no_box_from_pickup_or_confirm(client):
@@ -56,7 +56,7 @@ def test_a_wrong_pickup_secret_gets_no_box_from_pickup_or_confirm(client):
     unknown = card_call(client, "pickup", card("nobody"), "alice")
     assert (unknown.status_code, unknown.json()) == (403, {"detail": "unknown_card"})
     # nothing changed: both boxes still wait for their receivers
-    assert sql("SELECT (box_1 IS NOT NULL AND box_2 IS NOT NULL) FROM waiting_cards") == "t"
+    assert sql("SELECT (box_1 IS NOT NULL AND box_2 IS NOT NULL) FROM cards_waiting") == "t"
 
 
 def test_a_second_confirm_is_harmless_and_the_row_goes_after_both(client):
@@ -64,10 +64,10 @@ def test_a_second_confirm_is_harmless_and_the_row_goes_after_both(client):
     c = p["card"]
     assert card_call(client, "confirm", c, "alice").json() == {"status": "ok"}
     assert card_call(client, "confirm", c, "alice").json() == {"status": "ok"}
-    assert rows("waiting_cards") == "1"  # bob has not confirmed yet
-    assert sql("SELECT box_2 IS NULL FROM waiting_cards") == "t"
+    assert rows("cards_waiting") == "1"  # bob has not confirmed yet
+    assert sql("SELECT box_2 IS NULL FROM cards_waiting") == "t"
     assert card_call(client, "confirm", c, "bob").status_code == 200
-    assert rows("waiting_cards") == "0"
+    assert rows("cards_waiting") == "0"
     # the swap is done: the same answer as for an unknown card
     assert card_call(client, "confirm", c, "bob").status_code == 403
     assert card_call(client, "pickup", c, "alice").status_code == 403
@@ -89,18 +89,18 @@ def test_a_rescan_replaces_the_box_only_until_the_partner_joins(client):
     second = make_box(c, device("alice")["device_id"], inbox_of("a2")["inbox_id"])
     assert scan(client, c, "alice", first).json() == {"status": "waiting"}
     assert scan(client, c, "alice", second).json() == {"status": "waiting"}
-    assert sql("SELECT box_1 FROM waiting_cards") == second
+    assert sql("SELECT box_1 FROM cards_waiting") == second
     assert scan(client, c, "bob").json() == {"status": "paired", "box": second}
     # after the exchange a re-scan never replaces a stored box
     assert scan(client, c, "alice", first).json()["status"] == "paired"
-    assert sql("SELECT box_1 FROM waiting_cards") == second
+    assert sql("SELECT box_1 FROM cards_waiting") == second
 
 
 def test_an_exchange_burns_the_card_by_hash_only(client):
     pair(client, "hash")
     c = card("hash")
-    assert sql("SELECT route_id_hash FROM burned_cards") == hashlib.sha256(c["route_bytes"]).hexdigest()
-    assert c["route_id"] not in sql("SELECT string_agg(t::text, ' ') FROM burned_cards t")
+    assert sql("SELECT route_id_hash FROM cards_burned") == hashlib.sha256(c["route_bytes"]).hexdigest()
+    assert c["route_id"] not in sql("SELECT string_agg(t::text, ' ') FROM cards_burned t")
 
 
 def test_parallel_second_scans_pair_exactly_one(client):
@@ -113,7 +113,7 @@ def test_parallel_second_scans_pair_exactly_one(client):
     ]
     responses = post_concurrently(client, "/v3/cards", bodies)
     assert sorted(r.status_code for r in responses) == [200, 409, 409, 409]
-    assert rows("burned_cards") == "1"
+    assert rows("cards_burned") == "1"
 
 
 def test_parallel_confirms_still_leave_no_row(client):
@@ -123,7 +123,7 @@ def test_parallel_confirms_still_leave_no_row(client):
         bodies = [{"route_id": c["route_id"], "pickup_secret": pickup_secret(c, w)} for w in ("alice", "bob")] * 2
         responses = post_concurrently(client, "/v3/cards/confirm", bodies)
         assert all(r.status_code in (200, 403) for r in responses)
-        assert sql(f"SELECT count(*) FROM waiting_cards WHERE route_id = '{c['route_id']}'") == "0"
+        assert sql(f"SELECT count(*) FROM cards_waiting WHERE route_id = '{c['route_id']}'") == "0"
 
 
 def test_malformed_bodies_are_refused(client):
@@ -134,7 +134,7 @@ def test_malformed_bodies_are_refused(client):
     ):
         assert client.post("/v3/cards", json={**good, **change}).status_code == 422
     assert client.post("/v3/cards", content=b"{not json", headers={"content-type": "application/json"}).status_code == 422
-    assert rows("waiting_cards") == "0"
+    assert rows("cards_waiting") == "0"
 
 
 def test_the_new_card_breaker_answers_503_and_stores_nothing(client, monkeypatch):
@@ -144,4 +144,4 @@ def test_the_new_card_breaker_answers_503_and_stores_nothing(client, monkeypatch
     c = card("busy")
     response = scan(client, c, "alice")
     assert (response.status_code, response.json()) == (503, {"detail": "busy"})
-    assert rows("waiting_cards") == "0"
+    assert rows("cards_waiting") == "0"

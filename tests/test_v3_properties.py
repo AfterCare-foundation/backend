@@ -8,7 +8,7 @@ from tests.conftest import (
     TEST_DATABASE_URL,
 )
 
-TABLES = ("devices3", "waiting_cards", "burned_cards", "inboxes", "inbox_messages", "used_campaigns3", "daily_stats")
+TABLES = ("devices", "cards_waiting", "cards_burned", "inboxes", "inbox_messages", "campaigns_used", "daily_stats")
 
 
 def entities(label):
@@ -53,10 +53,10 @@ def test_no_row_links_two_devices_a_device_to_a_card_or_inbox_or_two_inboxes(cli
 def test_after_both_confirm_no_card_row_is_left_and_the_burn_is_a_hash(client, sent):
     run_cycle(client)
     d = dump()
-    assert d["waiting_cards"] == []
-    assert len(d["burned_cards"]) == 1
-    assert card("cycle")["route_id"] not in d["burned_cards"][0]
-    assert len(d["devices3"]) == 2 and len(d["inboxes"]) == 2 and len(d["inbox_messages"]) == 2
+    assert d["cards_waiting"] == []
+    assert len(d["cards_burned"]) == 1
+    assert card("cycle")["route_id"] not in d["cards_burned"][0]
+    assert len(d["devices"]) == 2 and len(d["inboxes"]) == 2 and len(d["inbox_messages"]) == 2
 
 
 def test_nothing_in_the_database_holds_a_secret_in_the_clear(client, sent):
@@ -89,7 +89,7 @@ def test_the_schema_has_no_column_that_could_link(client):
         table, col = name.split(".")
         if table == "inbox_messages":
             assert col in ("id", "inbox_id_hash", "payload", "created_date")
-        if table == "devices3":
+        if table == "devices":
             assert col in ("device_id_hash", "credential_hash", "push_token", "platform", "lang", "created_date", "last_seen")
     # the only foreign key points from a message to its inbox
     fks = sql(
@@ -105,6 +105,9 @@ def test_logs_hold_no_id_hash_secret_token_box_or_payload(client, sent, caplog):
         client.post("/v3/inbox", json={"inboxes": [inbox_of("alice:cycle"), inbox_of("ghost")]})
         client.post("/v3/cards/pickup", json={"route_id": card("none")["route_id"], "pickup_secret": sha256_hex("s")})
         client.post("/v3/notify", content=b"{", headers={"content-type": "application/json"})
+        client.post("/v3/cards/withdraw", json={"route_id": card("cycle")["route_id"], "pickup_secret": pickup_secret(card("cycle"), "alice")})
+        client.post("/v3/cards/withdraw", json={"route_id": card("none")["route_id"], "pickup_secret": sha256_hex("s")})
+        client.request("DELETE", "/v3/inboxes", json={"inboxes": [inbox_of("alice:cycle"), inbox_of("ghost")]})
         client.request("DELETE", "/v3/devices", json={
             "device_id": device("alice")["device_id"], "device_credential": device("alice")["device_credential"],
             "inboxes": [inbox_of("alice:cycle")],

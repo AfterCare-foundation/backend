@@ -129,16 +129,19 @@ def sql(statement: str) -> str:
 
 @pytest.fixture(scope="session", autouse=True)
 def migration_012():
-    """Migrations 012 (v3 matching) and 013 (hashed inbox ids) on the guarded test database before any test.
+    """Migrations 012 (v3 matching), 013 (hashed inbox ids) and 014 (table names) on the guarded test
+    database before any test.
 
     012 drops the old tables and names the old inbox_id column, so it runs only
-    while inboxes has no inbox_id_hash column. 013 is safe to run again.
+    while inboxes has no inbox_id_hash column (and it refuses to run after 014).
+    013 and 014 are safe to run again.
     """
     from pathlib import Path
 
     folder = Path(__file__).resolve().parent.parent / "migrations"
     s012 = (folder / "012_matching.sql").read_text(encoding="utf-8")
     s013 = (folder / "013_inbox_id_hash.sql").read_text(encoding="utf-8")
+    s014 = (folder / "014_table_names.sql").read_text(encoding="utf-8")
 
     async def apply():
         conn = await asyncpg.connect(TEST_DATABASE_URL)
@@ -150,6 +153,7 @@ def migration_012():
             if not hashed:
                 await conn.execute(s012)
             await conn.execute(s013)
+            await conn.execute(s014)
         finally:
             await conn.close()
 
@@ -336,7 +340,7 @@ async def swap_token_async(name: str, new_token: str) -> None:
     conn = await asyncpg.connect(TEST_DATABASE_URL)
     try:
         await conn.execute(
-            "UPDATE devices3 SET push_token = $2 WHERE device_id_hash = $1",
+            "UPDATE devices SET push_token = $2 WHERE device_id_hash = $1",
             raw_hash(device(name)["device_id"]), new_token,
         )
     finally:
@@ -344,4 +348,4 @@ async def swap_token_async(name: str, new_token: str) -> None:
 
 
 def token_of(name: str) -> str:
-    return sql(f"SELECT push_token FROM devices3 WHERE device_id_hash = '{raw_hash(device(name)['device_id'])}'")
+    return sql(f"SELECT push_token FROM devices WHERE device_id_hash = '{raw_hash(device(name)['device_id'])}'")
