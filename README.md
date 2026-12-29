@@ -51,7 +51,7 @@ The infection name is chosen in the **app** at notify time and encrypted on the 
 
 - Only the first scanner can leave one, proved by its pickup secret, and only until the second scan. After that the answer is `scanned`: the phone collects the partner's box and uses `notify`. One lock covers both, so an alert is either in the second scan's answer or refused, never lost in between.
 - The second scan's answer carries the alerts (`alerts`). They stay until that phone confirms, so a lost answer loses nothing. **No push is sent**: that phone has the app open.
-- **The receiving app holds the alert back for a random 2 to 24 hours** and then shows it with its own local notification, so it does not appear at the moment of the scan. Alerts with a prevention deadline (HIV, mpox) are shown at once. This is a founders' decision, and the server plays no part in it.
+- **The receiving app holds the alert back for a random 2 to 24 hours** and then shows it with its own local notification, so it does not appear at the moment of the scan. HIV and mpox alerts are shown at once while prevention can still help (PEP 72 hours, vaccine 14 days, counted from the day the sender saved the card). This is a founders' decision, and the server plays no part in it.
 - What the server newly learns: that an alert waits on a certain card. It cannot read it, and no column says which phone left it. While the card waits, a database copy plus that card's token opens the alert, as it opens the box.
 - "Delete my data" on the sender's phone withdraws its waiting cards, and alerts left with them go too.
 

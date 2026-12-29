@@ -188,7 +188,7 @@ Notes:
 - Call `POST /v3/devices` at every launch, at most once a day.
 - Call `POST /v3/inboxes` before the card scan.
 - Confirm only after storing the received box and any `alerts` that came with it.
-- Hold alerts that came with a scan back for a random 2 to 24 hours before showing them, except those with a prevention deadline (HIV, mpox).
+- Hold alerts that came with a scan back for a random 2 to 24 hours before showing them, except HIV and mpox alerts while prevention can still help (72 hours, 14 days). For that, an alert left with a card may carry one more field, last in the JSON: `"by":"YYYY-MM-DD"`, the UTC day the sender saved the card. It is sent only for these two infections and only while the time has not run out. The padded size stays 256 bytes, so the server cannot tell.
 - Use a fresh random 12-byte nonce for every box and message. Both phones on a card share `match_key` and `msg_key`, so a reused nonce breaks AES-GCM. The nonce below is for tests only.
 - "Delete my data", in this order: `POST /v3/cards/withdraw` for each card still waiting (one per request); `DELETE /v3/inboxes` for every inbox in batches of at most 100; then `DELETE /v3/devices` with `inboxes: []`. Do not list inboxes in the last call that were already deleted: an unproven inbox fails that request with `403 unknown_inbox` and deletes nothing. A row whose secret the phone no longer holds cannot be removed and expires after 180 days.
 - Drop alerts that no card's `msg_key` opens. Deduplicate on the message id and the STI: the server does not deduplicate.
