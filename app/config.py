@@ -73,6 +73,9 @@ class Settings(BaseSettings):
     # Unread messages one inbox may hold. Over this a delivery is dropped silently,
     # with the same 200 as an unknown inbox: a flood can only fill the inboxes it targets.
     inbox_max_messages: int = 50
+    # Alerts one waiting card may hold (one per infection, so few are ever needed).
+    # Over this an alert is dropped silently, like one to a full inbox.
+    card_max_alerts: int = 10
 
     # Delivery alert emails to the founders. ALERT_EMAILS is comma-separated and
     # parsed by parse_alert_emails (pydantic would want JSON for a list). Empty = alerts off.

@@ -132,8 +132,10 @@ async def join_card(conn: asyncpg.Connection, body) -> dict:
                 if ph == row["pickup_hash_1"] and row["pickup_hash_2"] is None:
                     await conn.execute("UPDATE cards_waiting SET box_1 = $2 WHERE route_id = $1", body.route_id, body.box)
                     return {"status": "waiting"}
-                other = row["box_2"] if ph == row["pickup_hash_1"] else row["box_1"]
-                return {"status": "paired", "box": other}
+                if ph == row["pickup_hash_1"]:
+                    return {"status": "paired", "box": row["box_2"]}
+                # The second phone may ask again after a lost answer: its alerts stay until it confirms.
+                return await _with_alerts(conn, body.route_id, {"status": "paired", "box": row["box_1"]})
 
             route_hash = sha256_bytes(bytes.fromhex(body.route_id))
             if await conn.fetchval("SELECT 1 FROM cards_burned WHERE route_id_hash = $1", route_hash):
@@ -151,7 +153,7 @@ async def join_card(conn: asyncpg.Connection, body) -> dict:
                 )
                 await conn.execute("INSERT INTO cards_burned (route_id_hash) VALUES ($1)", route_hash)
                 exchanged = True
-                result = {"status": "paired", "box": row["box_1"]}
+                result = await _with_alerts(conn, body.route_id, {"status": "paired", "box": row["box_1"]})
             else:
                 await conn.execute(
                     "INSERT INTO cards_waiting (route_id, box_1, pickup_hash_1) VALUES ($1, $2, $3)",
@@ -172,6 +174,50 @@ async def join_card(conn: asyncpg.Connection, body) -> dict:
     if exchanged:
         await stats.bump(conn, stats.PAIRINGS_COMPLETED)
     return result
+
+
+async def _with_alerts(conn, route_id: str, answer: dict) -> dict:
+    """Adds the alerts the first phone left with the card. The key is absent when there are none."""
+    rows = await conn.fetch("SELECT payload FROM card_alerts WHERE route_id = $1 ORDER BY id", route_id)
+    return {**answer, "alerts": [r["payload"] for r in rows]} if rows else answer
+
+
+async def leave_alert(conn: asyncpg.Connection, body) -> dict:
+    """The first phone leaves a locked alert with a card its partner has not scanned yet.
+
+    `left`: stored (or already stored by an earlier try, or dropped because the card is full).
+    `scanned`: the partner was faster. Nothing is stored; the phone collects the partner's box
+    and sends the alert to their inbox instead. No push here: the second scan hands it over.
+    """
+    hour = breakers.messages.try_acquire()
+    if hour is None:
+        if breakers.messages.trip():
+            await stats.bump(conn, stats.BREAKER_TRIPS)
+        raise busy()
+    stored = False
+    try:
+        async with conn.transaction():
+            # The lock join_card takes: an alert is either in the second scan's answer or refused.
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", body.route_id)
+            row, _ = await _lock_card(conn, body)
+            # A burned card with one holder left (the other withdrew) will never be scanned again.
+            if row["pickup_hash_2"] is not None or await conn.fetchval(
+                "SELECT 1 FROM cards_burned WHERE route_id_hash = $1", sha256_bytes(bytes.fromhex(body.route_id))
+            ):
+                return {"status": "scanned"}
+            held = await conn.fetchval("SELECT count(*) FROM card_alerts WHERE route_id = $1", body.route_id)
+            if held < settings.card_max_alerts:
+                stored = await conn.fetchval(
+                    "INSERT INTO card_alerts (route_id, payload) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING true",
+                    body.route_id, body.payload,
+                ) is True
+    finally:
+        if not stored:
+            breakers.messages.release(hour)
+    if stored:
+        await stats.bump(conn, stats.MESSAGES_SENT)
+        await stats.bump(conn, stats.NOTIFY_TAPS)
+    return {"status": "left"}
 
 
 async def _lock_card(conn, body):
@@ -197,18 +243,22 @@ async def pickup_card(conn: asyncpg.Connection, body) -> dict:
 
 
 async def confirm_card(conn: asyncpg.Connection, body) -> None:
-    """Delete the box this phone received; delete the row when both boxes are gone."""
+    """Delete what this phone received; delete the row when both boxes are gone."""
+    collected = 0
     async with conn.transaction():
         row, k = await _lock_card(conn, body)
         if k == 1 and row["pickup_hash_2"] is not None:
             await conn.execute("UPDATE cards_waiting SET box_2 = NULL WHERE route_id = $1", body.route_id)
         elif k == 2:
             await conn.execute("UPDATE cards_waiting SET box_1 = NULL WHERE route_id = $1", body.route_id)
+            result = await conn.execute("DELETE FROM card_alerts WHERE route_id = $1", body.route_id)
+            collected = int(result.split()[-1])
         await conn.execute(
             "DELETE FROM cards_waiting WHERE route_id = $1 "
             "AND pickup_hash_2 IS NOT NULL AND box_1 IS NULL AND box_2 IS NULL",
             body.route_id,
         )
+    await stats.bump(conn, stats.MESSAGES_COLLECTED, collected)
 
 
 async def withdraw_card(conn: asyncpg.Connection, body) -> None:
@@ -220,11 +270,14 @@ async def withdraw_card(conn: asyncpg.Connection, body) -> None:
     - The partner has scanned: only this phone's box and pickup hash go. The card
       stays burned (the second scan burned it) and is never reopened. The partner
       keeps its own box and pickup hash; a row left with no box is deleted.
+    - Alerts left with the card go in every case: they are the first phone's to take
+      back, and no use once the second phone is gone.
     """
     async with conn.transaction():
         # The same lock join_card takes, so a scan and a withdrawal of one card run one after the other.
         await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", body.route_id)
         row, k = await _lock_card(conn, body)
+        await conn.execute("DELETE FROM card_alerts WHERE route_id = $1", body.route_id)
         if k == 1 and row["pickup_hash_2"] is None:
             await conn.execute("DELETE FROM cards_waiting WHERE route_id = $1", body.route_id)
         elif k == 1:

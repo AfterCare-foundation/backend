@@ -79,7 +79,7 @@ async def record_snapshot(conn: asyncpg.Connection) -> None:
                            ((SELECT COUNT(*) FROM cards_waiting WHERE pickup_hash_2 IS NULL)
                             + (SELECT COUNT(*) FROM cards_burned))::bigint AS value
                     UNION ALL SELECT $2, COUNT(*) FROM devices
-                    UNION ALL SELECT $3, COUNT(*) FROM inbox_messages
+                    UNION ALL SELECT $3, (SELECT COUNT(*) FROM inbox_messages) + (SELECT COUNT(*) FROM card_alerts)
                 ) m
                 ON CONFLICT (day, metric) DO UPDATE SET value = EXCLUDED.value
                 """,

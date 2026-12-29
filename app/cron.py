@@ -51,7 +51,23 @@ async def cleanup_expired_subscriptions():
                 short_ttl,
                 long_ttl,
             )
-            await stats.bump(conn, stats.MESSAGES_EXPIRED, int(result.split()[-1]))
+            expired = int(result.split()[-1])
+
+            # The same for alerts left with a card nobody else scanned.
+            result = await conn.execute(
+                """
+                DELETE FROM card_alerts
+                WHERE id IN (
+                    SELECT id FROM card_alerts
+                    WHERE created_date < CURRENT_DATE - $1::int
+                       OR route_id IN (SELECT route_id FROM cards_waiting WHERE created_date < CURRENT_DATE - $2::int)
+                    FOR UPDATE SKIP LOCKED
+                )
+                """,
+                short_ttl,
+                long_ttl,
+            )
+            await stats.bump(conn, stats.MESSAGES_EXPIRED, expired + int(result.split()[-1]))
 
             await conn.execute(
                 """

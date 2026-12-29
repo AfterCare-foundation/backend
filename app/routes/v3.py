@@ -9,6 +9,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends
 import app.database as database
 from app.database import get_db
 from app.models import (
+    V3CardAlertRequest,
     V3CardProof,
     V3CreateInboxRequest,
     V3DeleteDeviceRequest,
@@ -67,6 +68,11 @@ async def confirm_card(body: V3CardProof, conn: asyncpg.Connection = Depends(get
 async def withdraw_card(body: V3CardProof, conn: asyncpg.Connection = Depends(get_db)):
     await v3_flow.withdraw_card(conn, body)
     return {"status": "ok"}
+
+
+@router.post("/cards/alert")
+async def leave_alert(body: V3CardAlertRequest, conn: asyncpg.Connection = Depends(get_db)):
+    return await v3_flow.leave_alert(conn, body)
 
 
 @router.post("/notify")

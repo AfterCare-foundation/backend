@@ -42,7 +42,7 @@ OLD_TABLES = (
     "token_subscriptions", "mailbox", "notification_campaigns", "burned_codes",
     "slots", "slot_mailbox", "burned_routes", "used_campaigns",
 )
-NEW_TABLES = ("devices", "cards_waiting", "cards_burned", "inboxes", "inbox_messages", "campaigns_used")
+NEW_TABLES = ("devices", "cards_waiting", "card_alerts", "cards_burned", "inboxes", "inbox_messages", "campaigns_used")
 
 
 @pytest.mark.parametrize("method,path,body", OLD_REQUESTS, ids=[f"{m} {p}" for m, p, _ in OLD_REQUESTS])

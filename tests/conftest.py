@@ -129,12 +129,12 @@ def sql(statement: str) -> str:
 
 @pytest.fixture(scope="session", autouse=True)
 def migration_012():
-    """Migrations 012 (v3 matching), 013 (hashed inbox ids) and 014 (table names) on the guarded test
+    """Migrations 012 (v3 matching), 013 (hashed inbox ids), 014 (table names) and 015 (card alerts) on the guarded test
     database before any test.
 
     012 drops the old tables and names the old inbox_id column, so it runs only
     while inboxes has no inbox_id_hash column (and it refuses to run after 014).
-    013 and 014 are safe to run again.
+    013, 014 and 015 are safe to run again.
     """
     from pathlib import Path
 
@@ -142,6 +142,7 @@ def migration_012():
     s012 = (folder / "012_matching.sql").read_text(encoding="utf-8")
     s013 = (folder / "013_inbox_id_hash.sql").read_text(encoding="utf-8")
     s014 = (folder / "014_table_names.sql").read_text(encoding="utf-8")
+    s015 = (folder / "015_card_alerts.sql").read_text(encoding="utf-8")
 
     async def apply():
         conn = await asyncpg.connect(TEST_DATABASE_URL)
@@ -154,6 +155,7 @@ def migration_012():
                 await conn.execute(s012)
             await conn.execute(s013)
             await conn.execute(s014)
+            await conn.execute(s015)
         finally:
             await conn.close()
 

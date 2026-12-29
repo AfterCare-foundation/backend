@@ -156,6 +156,16 @@ class V3JoinCardRequest(V3CardProof):
         return require_blob("box", v)
 
 
+class V3CardAlertRequest(V3CardProof):
+    """One locked alert, left with a card the partner has not scanned yet."""
+    payload: str
+
+    @field_validator("payload")
+    @classmethod
+    def validate_payload(cls, v):
+        return require_blob("payload", v)
+
+
 class V3Delivery(_V3Model):
     device_id: str
     inbox_id: str

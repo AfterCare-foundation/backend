@@ -20,6 +20,7 @@ After the two people on a card have swapped contacts and confirmed, the server h
 |---|---|---|
 | `devices` | `SHA-256` of the random device id (to address the phone) and of the device credential (to prove updates and "delete my data"), the real push token and platform (Apple/Google need it; the token is emptied once Apple or Google report it dead, and comes back when the app registers again), the push language, the UTC date created and last seen | "Delete my data"; **180 days** unseen (`SUBSCRIPTION_TTL_DAYS`) |
 | `cards_waiting` | The card's `route_id` while it waits, two locked contact boxes (`box_1`, `box_2`), and a hash of each scanner's pickup secret | Each box when the phone it is for confirms; the whole row when both have; a phone's own box and pickup hash when it withdraws (`POST /v3/cards/withdraw`); **180 days** |
+| `card_alerts` | A 380-char locked alert left with a card its second person has not scanned yet, under the card's `route_id`, with a date only. It shows that *an alert waits on this card*, not from which phone | The second phone's confirm; a withdrawal by either phone; with its card row; **30 days** (`MAILBOX_TTL_DAYS`) |
 | `cards_burned` | `SHA-256` of the `route_id` of a used card, so a third scan is refused. Nothing about who | **180 days** |
 | `inboxes` | `SHA-256` of the inbox id (to find it; a database copy can't be used to post into it) and a hash of its secret | "Delete my data" (the phone lists its inboxes, `DELETE /v3/inboxes` in batches of 100, then `DELETE /v3/devices`); **180 days after creation** |
 | `inbox_messages` | A 380-char locked alert under the inbox id's hash, with a date only | The app's confirm after fetching; with its inbox; **30 days** (`MAILBOX_TTL_DAYS`) |
@@ -43,7 +44,16 @@ The infection name is chosen in the **app** at notify time and encrypted on the 
 3. **Second scan:** the server returns the first box, stores the second and burns the card. Answer: `paired`. The first phone fetches the second box with `POST /v3/cards/pickup`.
 4. **Each phone stores the box it received, then confirms** (`POST /v3/cards/confirm`). That deletes the box it received. The card row goes when both have confirmed.
 5. **Notify:** the sender sends `{device_id, inbox_id, payload}`. The server stores the payload under `inbox_id` and wakes `device_id`. There is no scheduling and no sender credential.
+   **If the partner has not scanned yet**, there is no inbox to address: the sender leaves the locked alert with the card (`POST /v3/cards/alert`) and the second scan hands it over (see below).
 6. The recipient opens the app, calls `POST /v3/inbox`, decrypts, then calls `POST /v3/inbox/confirm`. Fetching alone deletes nothing, so a crash cannot lose a message.
+
+**Alerts left with a card.** The first phone does not learn when its partner scans, so an alert kept on the phone would go out only when the sender opened the app again. Instead the alert waits with the card:
+
+- Only the first scanner can leave one, proved by its pickup secret, and only until the second scan. After that the answer is `scanned`: the phone collects the partner's box and uses `notify`. One lock covers both, so an alert is either in the second scan's answer or refused, never lost in between.
+- The second scan's answer carries the alerts (`alerts`). They stay until that phone confirms, so a lost answer loses nothing. **No push is sent**: that phone has the app open.
+- **The receiving app holds the alert back for a random 2 to 24 hours** and then shows it with its own local notification, so it does not appear at the moment of the scan. Alerts with a prevention deadline (HIV, mpox) are shown at once. This is a founders' decision, and the server plays no part in it.
+- What the server newly learns: that an alert waits on a certain card. It cannot read it, and no column says which phone left it. While the card waits, a database copy plus that card's token opens the alert, as it opens the box.
+- "Delete my data" on the sender's phone withdraws its waiting cards, and alerts left with them go too.
 
 **Withdrawing a waiting card.** `POST /v3/cards/withdraw` lets a phone take its own box back (it is part of "Delete my data"; one card per request, proved by the pickup secret):
 
@@ -160,6 +170,7 @@ See `.env.example`. Important flags:
 | `APNS_KEY` / `APNS_KEY_FILE`                                       | The `.p8` key: its text in `APNS_KEY` (for hosts without secret files), or a file path. Never commit it.                                                                                                                             |
 | `MAILBOX_TTL_DAYS`                                                 | Days an alert waits in an inbox for the app to fetch it, and a used campaign id is kept (default 30).                                                                                                                                |
 | `BREAKER_NEW_SLOTS_PER_HOUR`, `BREAKER_NOTIFIES_PER_HOUR`, `BREAKER_MESSAGES_PER_HOUR` | Circuit breakers per clock hour, per process: most new devices, inboxes and cards; most notifies (every one, also to an unknown inbox); most stored messages (only those actually stored). Defaults 1000, 50,000 and 50,000. Over the limit the route answers `503 busy` for everyone, so set them far above real peak; the founders tune them. |
+| `CARD_MAX_ALERTS` | Alerts one card may hold while it waits for its second scan (default 10). Past it an alert is dropped with the same answer. |
 | `INBOX_MAX_MESSAGES` | Unread messages one inbox may hold (default 50). Past it a delivery is dropped with the same `200` as an unknown inbox; confirming messages makes room again. |
 | `RUN_BACKGROUND_JOBS`                                              | The daily cleanup and the recipient hold in this process. With `false` no wake-up is ever held. Cleanup deletes expired devices, cards, burned cards and inboxes (`SUBSCRIPTION_TTL_DAYS`, 180 days), unfetched messages and used campaigns (`MAILBOX_TTL_DAYS`, 30 days). It never waits on a row a live request holds: that row is skipped and expires one daily run later. |
 | `SUBSCRIPTION_TTL_DAYS`                                            | Days a card, inbox, burned card or unseen device is kept (default 180).                                                                                                                                                              |
@@ -216,8 +227,9 @@ Push has two modes. With `PUSH_STUB_MODE=true` pushes are only logged and nobody
    It drops every v1 and v2.1 table (`IF EXISTS`, so it does not matter that Scalingo may never have had 008-011), creates the v3 tables and keeps `daily_stats`. It runs in one transaction: on any error nothing changes. Running it twice is harmless. If the `published_stats` view is missing (migration 010 never ran), apply `migrations/010_published_stats.sql` the same way; it is safe to repeat.
 3. **Apply 013** the same way (`psql -v ON_ERROR_STOP=1 "<tunnel URL>" -f migrations/013_inbox_id_hash.sql`). It replaces each stored inbox id by its `SHA-256` in place, keeps the foreign key and indexes, and runs in one transaction. Running it twice is harmless. **Do not re-run 012 after 013**: 012 fails on the renamed column (checked on a scratch schema) and changes nothing. Run 013, then 014 and the deploy, back to back: the old code fails on the inbox routes once 013 has run, and the new code fails without it. There is no down-migration. If the deploy fails, fix forward or restore the backup.
 4. **Apply 014** (`psql -v ON_ERROR_STOP=1 "<tunnel URL>" -f migrations/014_table_names.sql`). It renames `devices3` to `devices`, `waiting_cards` to `cards_waiting`, `burned_cards` to `cards_burned` and `used_campaigns3` to `campaigns_used`, with their primary keys, CHECK constraints and indexes. Nothing is copied or dropped, so every row stays. One transaction; running it twice is harmless; it raises an error, and changes nothing, if a new name is already taken or the end state is not reached. **Run it directly before the deploy, back to back:** the code and this file do not work with each other's names (the old code fails on every v3 route once 014 has run, and the new code fails without it), so the app answers `500` between the two steps. There is no down-migration. **Do not re-run 012 after 014**: 012 drops a table called `devices` (the v1 one), which is now the live device table; 012 now refuses to run once `cards_waiting` exists.
-5. **Deploy** the code.
-6. **Alerts stop working** between this deploy and the moment both founders have installed the `/v3` app and re-scanned, because old app builds get `404` on every old path. Only the two founders use the app, so there is no side-by-side period.
+5. **Apply 015** (`psql -v ON_ERROR_STOP=1 "<tunnel URL>" -f migrations/015_card_alerts.sql`). It adds the `card_alerts` table and changes nothing else. The running code ignores it, so it can go in before the deploy at any time; the new code needs it (scans and withdrawals fail without it). Running it twice is harmless.
+6. **Deploy** the code.
+7. **Alerts stop working** between this deploy and the moment both founders have installed the `/v3` app and re-scanned, because old app builds get `404` on every old path. Only the two founders use the app, so there is no side-by-side period.
 
 An older `.env` may still hold settings that no longer exist; unknown settings in `.env` stop startup. Delete these lines: `MAX_SUBSCRIPTIONS_PER_DAY`, `DEAD_TOKEN_GRACE_DAYS`, `NOTIFY_RATE_LIMIT_DAYS`, `NOTIFY_MAX_CAMPAIGNS`, `NOTIFY_MAX_CAMPAIGNS_PER_DAY`, `NOTIFY_MAX_CONTACTS_PER_CAMPAIGN`. On Scalingo, remove the same variables from the app's environment. Optionally add `BREAKER_MESSAGES_PER_HOUR`.
 
@@ -240,10 +252,11 @@ All ids and secrets are **64 lowercase hex characters** (32 random bytes). Every
 | `DELETE /v3/devices` | `{device_id, device_credential, inboxes: [{inbox_id, inbox_secret}]}` (0-100) | `200 {"status":"ok"}` and the device, those inboxes and their messages are gone; `403 device_mismatch` (unknown and wrong are the same); `403 unknown_inbox` deletes nothing |
 | `POST /v3/inboxes` | `{inbox_id, inbox_secret}` | `200 {"status":"ok"}` (an existing id is never changed); `503 busy` |
 | `DELETE /v3/inboxes` | `{inboxes: [{inbox_id, inbox_secret}]}` (1-100) | `200 {"status":"ok","deleted":n}`: every listed inbox whose secret matches, and its messages, are gone. No device credential. A wrong secret or an unknown id is not an error: it counts 0, so a repeat after a lost answer is safe |
-| `POST /v3/cards` | `{route_id, pickup_secret, box}` | `200 {"status":"waiting"}` or `200 {"status":"paired","box":<other box or null>}`; `409 code_in_use` for a full or burned card (one identical answer); `503 busy` |
+| `POST /v3/cards` | `{route_id, pickup_secret, box}` | `200 {"status":"waiting"}` or `200 {"status":"paired","box":<other box or null>,"alerts":[payload, ...]}` (`alerts` only for the second scanner, and only if there are any); `409 code_in_use` for a full or burned card (one identical answer); `503 busy` |
 | `POST /v3/cards/pickup` | `{route_id, pickup_secret}` | `200 {"box":<other box or null>}`; `403 unknown_card` |
 | `POST /v3/cards/confirm` | `{route_id, pickup_secret}` | `200 {"status":"ok"}` (a second confirm changes nothing); `403 unknown_card` |
 | `POST /v3/cards/withdraw` | `{route_id, pickup_secret}` | `200 {"status":"ok"}`: this phone's box and pickup hash are gone (see "Withdrawing a waiting card"); `403 unknown_card` for an unknown card, a wrong secret and a repeat |
+| `POST /v3/cards/alert` | `{route_id, pickup_secret, payload}` | `200 {"status":"left"}`: the alert waits with the card; `200 {"status":"scanned"}`: the partner has scanned, nothing was stored; `403 unknown_card`; `503 busy` |
 | `POST /v3/notify` | `{campaign_id, deliveries: [{device_id, inbox_id, payload}]}` (exactly 1) | `200 {"status":"ok"}` (the same for known and unknown inboxes and devices); `409 campaign_already_used`; `503 busy` |
 | `POST /v3/inbox` | `{inboxes: [{inbox_id, inbox_secret}], first_open_today?, first_open_this_month?}` (1-100) | `200 {"messages": [{"id", "inbox_id", "enc"}]}`, oldest first, at most 200, deletes nothing; `403 unknown_inbox` |
 | `POST /v3/inbox/confirm` | `{inboxes, ids}` (ids 1-200) | `200 {"status":"ok","deleted":n}`; `403 unknown_inbox` |
@@ -263,7 +276,7 @@ app/main.py              FastAPI app, logging, no access log, shutdown flush of 
 app/routes/v3.py         HTTP handlers (thin)
 app/services/            v3 flow, devices, circuit breakers, recipient hold (in memory), push (stub/APNs/FCM)
 app/cron.py              Daily cleanup of every table at its expiry
-migrations/              SQL, applied in order (001-011 are history; 012 drops the v1 and v2.1 tables and creates the v3 tables; 013 stores inbox ids hashed; 014 renames the v3 tables without numbers)
+migrations/              SQL, applied in order (001-011 are history; 012 drops the v1 and v2.1 tables and creates the v3 tables; 013 stores inbox ids hashed; 014 renames the v3 tables without numbers; 015 adds alerts left with a card)
 docs/CRYPTO.md           What the app must do so both sides agree (keys, boxes, hashing, encryption, test vectors)
 pyproject.toml, uv.lock  Dependencies (ranges) and the exact pinned versions
 ```
