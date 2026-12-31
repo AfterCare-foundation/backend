@@ -147,6 +147,7 @@ Cipher: AES-256-GCM with `match_key`, a fresh random 12-byte nonce, no AAD. The 
 4. The first phone learns of the exchange with `POST /v3/cards/pickup` and gets the second box.
 5. Each phone stores the box it received, then calls `POST /v3/cards/confirm`. That deletes the box it received. The card row is deleted when both have confirmed.
 6. To alert a partner, the sender calls `POST /v3/notify` with the partner's `device_id` and `inbox_id` from the box. The server stores the payload under `inbox_id` and wakes `device_id`.
+   If the partner has not scanned yet, the sender calls `POST /v3/cards/alert` with the same kind of payload. The server keeps it with the card and hands it over in the answer to the second scan (`alerts`). The second phone stores it, then `confirm` deletes it together with the box.
 7. The recipient fetches with `POST /v3/inbox`, decrypts, stores, then calls `POST /v3/inbox/confirm`.
 
 ### 5.4 Endpoints
@@ -159,10 +160,11 @@ Bodies refuse unknown fields. Every id and secret is exactly 64 lowercase hex. E
 | `DELETE /v3/devices` | `device_id, device_credential, inboxes:[{inbox_id, inbox_secret}]` (0–100) | `{"status":"ok"}` | `403 device_mismatch` (unknown and wrong give one answer), `403 unknown_inbox` (nothing deleted) |
 | `POST /v3/inboxes` | `inbox_id, inbox_secret` | `{"status":"ok"}` | `503 busy` |
 | `DELETE /v3/inboxes` | `inboxes:[{inbox_id, inbox_secret}]` (1–100) | `{"status":"ok","deleted":n}` | none for a wrong secret or an unknown id (they count 0) |
-| `POST /v3/cards` | `route_id, pickup_secret, box` | `{"status":"waiting"}` or `{"status":"paired","box":<other box or null>}` | `409 code_in_use`, `503 busy` |
+| `POST /v3/cards` | `route_id, pickup_secret, box` | `{"status":"waiting"}` or `{"status":"paired","box":<other box or null>,"alerts":[payload,…]}` (`alerts` only for the second scanner, and only when there are any) | `409 code_in_use`, `503 busy` |
 | `POST /v3/cards/pickup` | `route_id, pickup_secret` | `{"box":<other box or null>}` | `403 unknown_card` |
 | `POST /v3/cards/confirm` | `route_id, pickup_secret` | `{"status":"ok"}` | `403 unknown_card` |
 | `POST /v3/cards/withdraw` | `route_id, pickup_secret` | `{"status":"ok"}` | `403 unknown_card` |
+| `POST /v3/cards/alert` | `route_id, pickup_secret, payload` | `{"status":"left"}` or `{"status":"scanned"}` | `403 unknown_card`, `503 busy` |
 | `POST /v3/notify` | `campaign_id, deliveries:[{device_id, inbox_id, payload}]` (exactly 1) | `{"status":"ok"}` | `409 campaign_already_used`, `503 busy` |
 | `POST /v3/inbox` | `inboxes:[{inbox_id, inbox_secret}]` (1–100), `first_open_today?`, `first_open_this_month?` | `{"messages":[{"id","inbox_id","enc"}]}` (at most 200, oldest first) | `403 unknown_inbox` |
 | `POST /v3/inbox/confirm` | `inboxes:[…]`, `ids:[uuid]` (1–200) | `{"status":"ok","deleted":n}` | `403 unknown_inbox` |
@@ -175,6 +177,7 @@ Notes:
 - `POST /v3/cards`: a re-scan with the same `pickup_secret` replaces the stored box only while the partner has not joined. A burned card and a full card give one identical `409 code_in_use`.
 - `pickup` and `confirm`: a wrong secret and an unknown card give the same `403 unknown_card`. A second confirm changes nothing. A `403 unknown_card` after both phones have confirmed means the swap is done.
 - `POST /v3/cards/withdraw`: the phone takes its own box back; one card per request. If the partner has not scanned, the row is deleted and the card is not burned, so it can be used again. If the partner has scanned, only this phone's box and pickup hash are deleted and the card stays burned (the second scan burned it; a withdrawal never reopens it). The partner keeps its own box, and its `pickup` then answers `{"box":null}`. An unknown card, a wrong secret and a repeated withdrawal all give the same `403 unknown_card`.
+- `POST /v3/cards/alert`: one alert per request. `left` means it waits with the card; the same payload sent again after a lost answer is stored once. `scanned` means the partner has already scanned and nothing was stored: collect the box and use `notify`. A card holds at most 10 alerts (`CARD_MAX_ALERTS`); more are dropped with the same `left`. They expire after 30 days, and either phone's withdrawal deletes them. The server sends no push for them.
 - `DELETE /v3/inboxes`: deletes each listed inbox whose secret matches, with its messages. There is no device credential, because no inbox is linked to a device. Nothing is refused for a wrong secret or an unknown id: it counts 0 in `deleted`, so the same batch can be sent again after a lost answer. It is the way to erase more than 100 inboxes, which `DELETE /v3/devices` cannot take in one request.
 - `POST /v3/notify`: no credential. A reused `campaign_id` answers `409`; treat it as "already sent". A delivery to an unknown inbox or device, or to an inbox that already holds 50 unread messages (the server drops it), gets the same `200` as any other. On `503 busy` nothing was stored: retry later with the same body and campaign id. A failed wake-up push is not retried; the message waits in the inbox for 30 days.
 - `POST /v3/inbox` and `/v3/inbox/confirm`: any unproven inbox fails the whole request and nothing changes. Wrong secret and unknown inbox give the same answer.
@@ -184,7 +187,8 @@ Notes:
 - One delivery per notify request (the server answers `422` to more); one card or inbox per write request. Back-to-back requests still sit next to each other in the database, so spacing them out in time is what adds privacy.
 - Call `POST /v3/devices` at every launch, at most once a day.
 - Call `POST /v3/inboxes` before the card scan.
-- Confirm only after storing the received box.
+- Confirm only after storing the received box and any `alerts` that came with it.
+- Hold alerts that came with a scan back for a random 2 to 24 hours before showing them, except HIV and mpox alerts while prevention can still help (72 hours, 14 days). For that, an alert left with a card may carry one more field, last in the JSON: `"by":"YYYY-MM-DD"`, the UTC day the sender saved the card. It is sent only for these two infections and only while the time has not run out. The padded size stays 256 bytes, so the server cannot tell.
 - Use a fresh random 12-byte nonce for every box and message. Both phones on a card share `match_key` and `msg_key`, so a reused nonce breaks AES-GCM. The nonce below is for tests only.
 - "Delete my data", in this order: `POST /v3/cards/withdraw` for each card still waiting (one per request); `DELETE /v3/inboxes` for every inbox in batches of at most 100; then `DELETE /v3/devices` with `inboxes: []`. Do not list inboxes in the last call that were already deleted: an unproven inbox fails that request with `403 unknown_inbox` and deletes nothing. A row whose secret the phone no longer holds cannot be removed and expires after 180 days.
 - Drop alerts that no card's `msg_key` opens. Deduplicate on the message id and the STI: the server does not deduplicate.

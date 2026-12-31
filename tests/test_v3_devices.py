@@ -80,7 +80,7 @@ def test_delete_my_data_removes_the_device_its_inboxes_and_messages_and_nothing_
     client.post("/v3/notify", json=notify_body([delivery("alice", "a1")]))
     client.post("/v3/notify", json=notify_body([delivery("bob", "b1")]))
     client.post("/v3/cards", json={"route_id": "ab" * 32, "pickup_secret": "cd" * 32, "box": delivery("x", "y")["payload"]})
-    tables = ("devices", "cards_waiting", "cards_burned", "inboxes", "inbox_messages", "campaigns_used")
+    tables = ("devices", "cards_waiting", "card_alerts", "cards_burned", "inboxes", "inbox_messages", "campaigns_used")
     before = {t: int(sql(f"SELECT count(*) FROM {t}")) for t in tables}
     stats_before = sql("SELECT count(*) FROM daily_stats WHERE metric = 'delete_requests'")
 

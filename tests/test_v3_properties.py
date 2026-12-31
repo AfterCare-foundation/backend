@@ -8,7 +8,7 @@ from tests.conftest import (
     TEST_DATABASE_URL,
 )
 
-TABLES = ("devices", "cards_waiting", "cards_burned", "inboxes", "inbox_messages", "campaigns_used", "daily_stats")
+TABLES = ("devices", "cards_waiting", "card_alerts", "cards_burned", "inboxes", "inbox_messages", "campaigns_used", "daily_stats")
 
 
 def entities(label):
@@ -89,14 +89,16 @@ def test_the_schema_has_no_column_that_could_link(client):
         table, col = name.split(".")
         if table == "inbox_messages":
             assert col in ("id", "inbox_id_hash", "payload", "created_date")
+        if table == "card_alerts":
+            assert col in ("id", "route_id", "payload", "created_date")
         if table == "devices":
             assert col in ("device_id_hash", "credential_hash", "push_token", "platform", "lang", "created_date", "last_seen")
-    # the only foreign key points from a message to its inbox
+    # the only foreign keys point from a message to its inbox and from a left alert to its card
     fks = sql(
-        "SELECT string_agg(conrelid::regclass || '->' || confrelid::regclass, ',') FROM pg_constraint "
+        "SELECT string_agg(conrelid::regclass || '->' || confrelid::regclass, ',' ORDER BY conrelid::regclass::text) FROM pg_constraint "
         "WHERE contype = 'f' AND connamespace = 'public'::regnamespace"
     )
-    assert fks == "inbox_messages->inboxes"
+    assert fks == "card_alerts->cards_waiting,inbox_messages->inboxes"
 
 
 def test_logs_hold_no_id_hash_secret_token_box_or_payload(client, sent, caplog):

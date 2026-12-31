@@ -90,7 +90,7 @@ def test_endpoints_are_in_the_doc():
     doc = _v3()
     for path in (
         "/v3/devices", "/v3/inboxes", "/v3/cards", "/v3/cards/pickup", "/v3/cards/confirm",
-        "/v3/cards/withdraw", "/v3/notify", "/v3/inbox", "/v3/inbox/confirm",
+        "/v3/cards/withdraw", "/v3/cards/alert", "/v3/notify", "/v3/inbox", "/v3/inbox/confirm",
     ):
         assert f"`POST {path}" in doc
     for line in ("`DELETE /v3/devices", "`DELETE /v3/inboxes"):
